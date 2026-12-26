@@ -87,3 +87,9 @@ To undo the setup: `sudo rm /etc/udev/rules.d/70-pulse-explore.rules`, then repl
 - [FerrisPulse](https://github.com/Ferris-echo/FerrisPulse): the `0xB0` report layout
 - [Earshot](https://github.com/farazfarid/Earshot): the serial protocol. `pslink.py`
   ports its message code, MIT License; see `THIRD_PARTY_NOTICES.md`
+
+## License
+
+MIT, see `LICENSE`. Code ported from Earshot keeps its own MIT notice in
+`THIRD_PARTY_NOTICES.md`. `docs/sony-app.png` is a screenshot of Sony's app, included for
+reference only; the license does not cover it. This project is not affiliated with Sony.
