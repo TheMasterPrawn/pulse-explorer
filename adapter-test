@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""One-off test: read the earbud battery through a firmware 2.06 PS Link adapter.
+
+NOT read-only: it takes the role of Sony's Windows driver on the adapter's serial
+channel. Sound may stop until the adapter is unplugged and replugged.
+It sends only connection setup (which writes adapter connection state),
+acknowledgements and property reads; never firmware, volume, EQ or other setting commands.
+
+Messages ported from Earshot (https://github.com/farazfarid/Earshot),
+MIT License, Copyright (c) 2026 Fabian Faraz Farid. See THIRD_PARTY_NOTICES.md.
+"""
+import argparse
+import fcntl
+import glob
+import os
+import re
+import select
+import sys
+import termios
+import time
+import tty
+
+WAIT_FOR_LINK = 45   # seconds
+READ_FOR = 12        # seconds of battery reads once linked
+NAME, BATTERY = 0x03, 0x10
+ACK_PROPERTY = b"\x30\x01"
+
+
+def cobs_frame(data):
+    """COBS-encode a message and add the 00 terminator."""
+    out, block = bytearray(), bytearray()
+    for byte in data:
+        if byte:
+            block.append(byte)
+        if not byte or len(block) == 254:
+            out += bytes((len(block) + 1,)) + block
+            block.clear()
+    return bytes(out + bytes((len(block) + 1,)) + block + b"\0")
+
+
+def cobs_decode(frame):
+    """Decode one frame without its terminator; None if malformed."""
+    out, i = bytearray(), 0
+    while i < len(frame):
+        code = frame[i]
+        if code == 0 or i + code > len(frame):
+            return None
+        out += frame[i + 1:i + code]
+        i += code
+        if code < 255 and i < len(frame):
+            out.append(0)
+    return bytes(out)
+
+
+class Messages:
+    def __init__(self, serial, host):
+        self.serial = bytes.fromhex(serial.replace("-", ""))
+        self.host = host
+
+    def record(self, state):
+        return (self.serial[::-1] + self.host + bytes.fromhex("00004c05000000000002")
+                + bytes((state,)))
+
+    def startup(self):
+        h = bytes.fromhex
+        return [h("0001"), h("001810101010"), h("20000000520cf003001a03"),
+                h("20000000520af003020000"), h("001f80"),
+                h("001a") + self.serial[8:12],
+                h("0002001f") + self.record(0),
+                h("0005002300000000") + self.record(0),
+                h("00030100"), h("0020")]
+
+    def accept(self, address):
+        h = bytes.fromhex
+        return [h("20000000520cf003001a02"),
+                h("0002001f") + self.record(1),
+                h("00050023") + address[::-1] + self.record(1),
+                h("0006") + address + b"\0"]
+
+    def connected(self):
+        h = bytes.fromhex
+        return [h("100300"), h("20000000520cf003001a01"), h("0002001f") + self.record(0)]
+
+
+def audio_config(offer, tail):
+    """Answer to the headset's audio offer; None if the offer looks unfamiliar."""
+    if len(offer) != 62 or offer[44] & 0xF0 != 0xF0 or len(tail) != 6:
+        return None
+    return b"\x00\x10" + bytes((offer[44] & 0xEF,)) + offer[45:62] + tail[2:6]
+
+
+def read_property(prop):
+    return bytes((0x20, 0x61, 0, 0, 0x52, 0, 0xFE, 3, prop, 0xFE, 0))
+
+
+def find_adapter():
+    """Return (tty path, USB serial). Only ever matches the adapter, not the case."""
+    found = []
+    for path in glob.glob("/sys/class/tty/ttyACM*"):
+        usb = os.path.dirname(os.path.realpath(f"{path}/device"))
+
+        def attr(name):
+            with open(f"{usb}/{name}", encoding="ascii") as f:
+                return f.read().strip()
+        if (attr("idVendor"), attr("idProduct")) == ("054c", "0ecc"):
+            if attr("bcdDevice") != "0206":
+                sys.exit(f"Adapter firmware is {attr('bcdDevice')}, not 0206; not running.")
+            found.append(("/dev/" + os.path.basename(path), attr("serial")))
+    if len(found) != 1:
+        sys.exit(f"Expected one PS Link adapter serial port, found {len(found)}.")
+    if not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", found[0][1]):
+        sys.exit("Unexpected adapter serial number format; not running.")
+    return found[0]
+
+
+def open_port(path):
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    fcntl.ioctl(fd, termios.TIOCEXCL)
+    tty.setraw(fd, termios.TCSANOW)
+    attrs = termios.tcgetattr(fd)
+    attrs[2] |= termios.CLOCAL | termios.CREAD
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+    return fd
+
+
+class Session:
+    def __init__(self, fd, messages):
+        self.fd, self.messages = fd, messages
+        self.start = time.monotonic()
+        self.queue = []          # (due time, message, tied to the current earbud connection)
+        self.rx = bytearray()
+        self.accepted = False
+        self.offer = None
+        self.linked_at = None
+        self.battery = []        # distinct replies
+        self.error = None
+
+    def log(self, text):
+        print(f"  {time.monotonic() - self.start:5.1f}s  {text}", flush=True)
+
+    def schedule(self, messages, gap, delay=0.0, per_link=True):
+        now = time.monotonic()
+        self.queue += [(now + delay + gap * i, m, per_link) for i, m in enumerate(messages)]
+        self.queue.sort(key=lambda item: item[0])
+
+    def send(self, message):
+        data = cobs_frame(message)
+        while data:
+            if not select.select([], [self.fd], [], 2)[1]:
+                raise OSError("adapter stopped accepting data")
+            data = data[os.write(self.fd, data):]
+
+    def handle(self, m):
+        """React to one decoded message. Identifying bytes are never logged."""
+        if m == b"\x00\x01\x00":
+            self.log("adapter answered")
+        elif m[:1] == b"\x10" and len(m) >= 2:
+            self.handle_status(m[1], m[2:])
+        elif m[:3] == b"\x18\x82\x03":
+            self.log(f"audio offer, {len(m)} bytes")
+            self.offer = m
+            self.schedule(self.messages.connected(), 0.05)
+        elif m[:2] == b"\x18\x01":
+            config = audio_config(self.offer or b"", m)
+            if self.offer is None:
+                self.error = "audio configuration arrived before any audio offer"
+            elif config is None:
+                self.error = "unfamiliar audio offer (Explore differs from Elite here)"
+            else:
+                self.schedule([config], 0, delay=0.16)
+        elif len(m) >= 7 and m[:2] == b"\x20\x20" and m[3] == 0x23:
+            self.send(ACK_PROPERTY)
+            self.handle_property(m[4], m[5], m[7:7 + m[6]])
+        elif m[:2] != b"\x30\x01":
+            self.log(f"other message, starts {m[:2].hex(' ')}, {len(m)} bytes")
+
+    def handle_status(self, kind, payload):
+        if kind in (0x00, 0x01, 0x06, 0x08):
+            self.send(bytes((0x10, kind, 0)))
+        if kind == 0x00:
+            self.log("no earbuds linked yet")
+        elif kind == 0x01 and not self.accepted and len(payload) >= 4:
+            self.log("earbuds announced, accepting")
+            self.accepted = True
+            self.schedule(self.messages.accept(payload[:4]), 0.05)
+        elif kind == 0x06 and self.linked_at is not None:
+            self.error = "earbuds disconnected"
+        elif kind == 0x06:
+            # Normal while the adapter changes hosts: wait for a new announcement.
+            self.log("earbuds disconnected before linking, still waiting")
+            self.accepted, self.offer = False, None
+            self.queue = [item for item in self.queue if not item[2]]
+        elif kind == 0x08 and self.linked_at is None:
+            self.log("earbuds linked, reading battery")
+            self.linked_at = time.monotonic()
+            self.schedule([read_property(NAME)], 0)
+            self.schedule([read_property(BATTERY)] * 4, 2.5, delay=0.1)
+        elif kind not in (0x00, 0x01, 0x08):
+            self.log(f"unknown status {kind:02x}, not answered")
+
+    def handle_property(self, prop, group, data):
+        if (prop, group) == (BATTERY, 0xFE):
+            self.log(f"BATTERY reply: {data.hex(' ')}   (decimal: {', '.join(map(str, data))})")
+            if data not in self.battery:
+                self.battery.append(data)
+        elif (prop, group) == (NAME, 0xFE):
+            self.log("name: " + data[1:].split(b"\0")[0].decode("utf-8", "replace"))
+        else:
+            self.log(f"property {prop:02x}/{group:02x}, {len(data)} bytes")
+
+    def run(self):
+        self.schedule(self.messages.startup(), 0.06, per_link=False)
+        while not self.error:
+            now = time.monotonic()
+            if self.linked_at is None and now - self.start > WAIT_FOR_LINK:
+                self.error = "timed out waiting for the earbuds to link"
+            if self.linked_at is not None and now - self.linked_at > READ_FOR:
+                break
+            while self.queue and self.queue[0][0] <= now:
+                self.send(self.queue.pop(0)[1])
+            wait = min(0.2, max(0, self.queue[0][0] - now)) if self.queue else 0.2
+            if not select.select([self.fd], [], [], wait)[0]:
+                continue
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                raise OSError("adapter disconnected")
+            self.rx += chunk
+            while b"\0" in self.rx:
+                frame, _, rest = self.rx.partition(b"\0")
+                self.rx = bytearray(rest)
+                message = cobs_decode(frame) if frame else None
+                if message:
+                    self.handle(message)
+
+
+def host_id():
+    return bytes(b % 255 + 1 for b in os.urandom(4))   # must not contain zero
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--check", action="store_true",
+                        help="only find the adapter and check access; send nothing")
+    args = parser.parse_args()
+
+    path, serial = find_adapter()
+    print(f"Adapter found at {path}, firmware 2.06.")
+    if not os.access(path, os.R_OK | os.W_OK):
+        sys.exit("No access to the port. Run this test with sudo.")
+    if args.check:
+        print("Access OK. Nothing was sent.")
+        return
+    print("This is not read-only. Sound may stop until you unplug and replug the adapter.\n"
+          "Take the earbuds out of the case so they are on and connected.")
+    if input("Type yes to continue: ").strip().lower() != "yes":
+        sys.exit("Cancelled. Nothing was sent.")
+
+    session = None
+    try:
+        fd = open_port(path)
+        session = Session(fd, Messages(serial, host_id()))
+        session.run()
+        error = session.error
+    except KeyboardInterrupt:
+        error = "stopped by you"
+    except (OSError, termios.error) as e:   # termios.error is not an OSError
+        error = str(e)
+    print()
+    if session and session.battery:
+        print("Got battery data: " + " | ".join(d.hex(" ") for d in session.battery))
+    else:
+        print("No battery data.")
+    if error:
+        print(f"Stopped early: {error}")
+    print("Now unplug the adapter and plug it back in to return it to normal.")
+    sys.exit(0 if session and session.battery else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Show PlayStation PULSE Explore earbud battery levels on Linux.
+
+Only reads HID feature report 0xB0; never writes to the device.
+Report layout as documented by the FerrisPulse project (docs/PULSE_EXPLORE.md):
+  [29:31] model: 11 00 = via PS Link adapter, 11 01 = via charging case on USB
+  [39]    bit 0 = earbuds linked to the adapter
+  [55]    battery, 0-15: low nibble = left, high nibble = right
+  [56]    bit 4 / bit 5 = left / right present (adapter: in use, case: docked)
+The charging case's own battery level has no known field.
+"""
+import argparse
+import errno
+import fcntl
+import glob
+import os
+import sys
+
+ADAPTER, CASE = 0x0ECC, 0x0ED0
+REPORT_ID, LENGTH = 0xB0, 64
+HIDIOCGFEATURE = 0xC0000000 | (LENGTH << 16) | (ord("H") << 8) | 0x07
+
+
+def find_devices():
+    for path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        with open(f"{path}/device/uevent", encoding="utf-8", errors="replace") as f:
+            props = dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+        _, vendor, product = (int(x, 16) for x in props["HID_ID"].split(":"))
+        if vendor == 0x054C and product in (ADAPTER, CASE):
+            yield "/dev/" + os.path.basename(path), product
+
+
+def declares_report(dev):
+    """True if the HID descriptor contains the item 'Report ID (0xB0)'."""
+    path = f"/sys/class/hidraw/{os.path.basename(dev)}/device/report_descriptor"
+    with open(path, "rb") as f:
+        return bytes((0x85, REPORT_ID)) in f.read()
+
+
+def read_report(dev):
+    fd = os.open(dev, os.O_RDONLY)
+    try:
+        buf = bytearray(LENGTH)
+        buf[0] = REPORT_ID
+        size = fcntl.ioctl(fd, HIDIOCGFEATURE, buf)
+        return bytes(buf[:size])
+    finally:
+        os.close(fd)
+
+
+def describe(report, product):
+    """Return (True if levels were decoded, lines to print) for one device."""
+    if len(report) != LENGTH or report[0] != REPORT_ID:
+        return False, ["unexpected reply (try --raw)"]
+    if report[29:31] != (b"\x11\x01" if product == CASE else b"\x11\x00"):
+        return False, ["no PULSE Explore data in reply (try --raw)"]
+    lines = []
+    linked = report[39] & 1
+    for name, level, bit in (("Left", report[55] & 15, 0x10),
+                             ("Right", report[55] >> 4, 0x20)):
+        present = report[56] & bit
+        percent = f"~{round(level * 100 / 15)}%"
+        if product == CASE:
+            text = (f"{percent} ({'full' if level == 15 else 'charging'})"
+                    if present else "not in case")
+        elif linked and present:
+            text = percent
+        else:
+            text = f"{percent} last reported (in case or off)"
+        lines.append(f"{name + ':':<7}{text}")
+    return True, lines
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Show PULSE Explore battery levels.")
+    parser.add_argument("--raw", action="store_true",
+                        help="also dump the report (device ID bytes hidden)")
+    args = parser.parse_args()
+
+    devices = list(find_devices())
+    if not devices:
+        sys.exit("No PlayStation Link adapter or USB-connected case found.")
+    ok = False
+    for dev, product in devices:
+        print("Charging case (USB)" if product == CASE else "PS Link adapter")
+        try:
+            report = read_report(dev)
+        except PermissionError:
+            print(f"  no permission to open {dev}; install the udev rule (see README.md)")
+            continue
+        except OSError as e:
+            if e.errno == errno.EPIPE and not declares_report(dev):
+                print("  this device's firmware has no 0xB0 battery report; not supported yet")
+            elif e.errno == errno.EPIPE:
+                print("  no battery data; are the earbuds on and connected?")
+            else:
+                print(f"  read failed: {e}")
+            continue
+        if args.raw:
+            shown = ["xx" if 3 <= i < 17 else f"{b:02x}" for i, b in enumerate(report)]
+            for i in range(0, len(shown), 16):
+                print(f"  {i:02d}: {' '.join(shown[i:i + 16])}")
+        decoded, lines = describe(report, product)
+        for line in lines:
+            print("  " + line)
+        ok = ok or decoded
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
