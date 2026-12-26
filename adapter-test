@@ -23,6 +23,8 @@ import tty
 WAIT_FOR_LINK = 45   # seconds
 READ_FOR = 12        # seconds of battery reads once linked
 NAME, BATTERY = 0x03, 0x10
+# Meaning unclear; Sony's driver reads these on connect. One may hold the case level.
+CANDIDATES = (0x00, 0x16, 0x1A)
 ACK_PROPERTY = b"\x30\x01"
 
 
@@ -91,6 +93,17 @@ def audio_config(offer, tail):
 
 def read_property(prop):
     return bytes((0x20, 0x61, 0, 0, 0x52, 0, 0xFE, 3, prop, 0xFE, 0))
+
+
+def supported_properties(data):
+    """Property numbers if data looks like a 256-bit support list, else None (a guess)."""
+    if len(data) != 32:
+        return None
+    for flip in (0, 7):   # lowest or highest bit first
+        props = [i for i in range(256) if data[i // 8] >> (i % 8 ^ flip) & 1]
+        if {NAME, BATTERY, 0x11, 0x14, 0x16, 0x1A} <= set(props) and len(props) < 128:
+            return props
+    return None
 
 
 def find_adapter():
@@ -196,6 +209,7 @@ class Session:
             self.linked_at = time.monotonic()
             self.schedule([read_property(NAME)], 0)
             self.schedule([read_property(BATTERY)] * 4, 2.5, delay=0.1)
+            self.schedule([read_property(p) for p in CANDIDATES], 0.3, delay=0.5)
         elif kind not in (0x00, 0x01, 0x08):
             self.log(f"unknown status {kind:02x}, not answered")
 
@@ -206,8 +220,15 @@ class Session:
                 self.battery.append(data)
         elif (prop, group) == (NAME, 0xFE):
             self.log("name: " + data[1:].split(b"\0")[0].decode("utf-8", "replace"))
+        elif (prop, group) == (0x00, 0xFE):
+            props = supported_properties(data)
+            self.log(f"property 00/fe, {len(data)} bytes, " + (
+                "not a support list" if props is None else
+                "possible support list: " + " ".join(f"{p:02x}" for p in props)))
         else:
-            self.log(f"property {prop:02x}/{group:02x}, {len(data)} bytes")
+            # Longer values can hold device addresses (4 bytes) or serials: length only.
+            shown = f": {data.hex(' ')}" if 0 < len(data) <= 3 else ""
+            self.log(f"property {prop:02x}/{group:02x}, {len(data)} bytes{shown}")
 
     def run(self):
         self.schedule(self.messages.startup(), 0.06, per_link=False)

@@ -122,6 +122,30 @@ class AdapterTest(unittest.TestCase):
         s.handle(b"\x20\x20\x88\x23\x10\xfe\x03\x48\x00\x00")
         self.assertEqual((s.battery, s.sent), ([b"\x48\0\0"], [adapter.ACK_PROPERTY]))
 
+    def test_property_values_hidden_when_long(self):
+        s, lines = FakeSession(), []
+        s.log = lines.append
+        s.handle(b"\x20\x20\x88\x23\x1a\xfe\x01\x64")
+        s.handle(b"\x20\x20\x88\x23\x01\xfe\x04\xaa\xbb\xcc\xdd")
+        self.assertEqual(lines, ["property 1a/fe, 1 bytes: 64", "property 01/fe, 4 bytes"])
+
+    def test_supported_properties(self):
+        props = [0x03, 0x10, 0x11, 0x14, 0x16, 0x1A, 0x21]
+        for flip in (0, 7):
+            data = bytearray(32)
+            for p in props:
+                data[p // 8] |= 1 << (p % 8 ^ flip)
+            self.assertEqual(adapter.supported_properties(bytes(data)), props)
+        for data in (bytes(32), b"\xff" * 32, bytes(31)):
+            self.assertIsNone(adapter.supported_properties(data))
+
+    def test_link_only_sends_reads(self):
+        s = FakeSession()
+        s.handle(b"\x10\x08\x10\x02")
+        self.assertEqual({m[8] for m in s.queued()}, {0x00, 0x03, 0x10, 0x16, 0x1A})
+        for m in s.queued():
+            self.assertEqual(m, adapter.read_property(m[8]))
+
     def test_termios_error_is_reported(self):
         out = io.StringIO()
         with mock.patch.object(adapter, "find_adapter", return_value=("/dev/null", SERIAL)), \
