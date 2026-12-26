@@ -133,11 +133,11 @@ def show_link():
         print(f"  no permission to open {e.filename}; run ./setup.sh")
         return {}, None
     except OSError as e:
-        print("  the adapter is in use by another program (pulse-tray with live levels on?)" if e.errno == errno.EBUSY
+        print("  the adapter is in use by another program (pulse-tray?)" if e.errno == errno.EBUSY
               else f"  could not open the adapter: {e}")
         return {}, None
     if levels:
-        for side in ["Left", "Right"] + sorted(set(levels) - {"Left", "Right"}):
+        for side in ("Left", "Right"):
             print(f"  {side + ':':<7}" + (f"{levels[side]}%" if side in levels else "not connected"))
         print(f"  {'Case:':<7}~{case}% (as last reported by the earbuds)")
     elif not problem:

@@ -179,6 +179,19 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual((s.links, s.slots, s.queued()), (0, set(), s.messages.all_gone()))
         self.assertIsNone(s.error)
 
+    def test_level_before_the_side_is_known_is_ignored(self):
+        s = FakeSession()
+        s.stay = True
+        early = b"\x20\x20\x88\x23\x10\xfe\x03\x4f\x59\x00"
+        s.handle(early)
+        self.assertEqual((s.battery, s.answered, s.sent), ({}, set(), [pslink.ACK_PROPERTY]))
+        self.link(s, LEFT, 0x10, 1)
+        s.handle(early)
+        self.assertEqual(s.battery, {"Left": (79, 89)})
+        s.handle(b"\x10\x06\x09\0")            # left leaves; slot 10 may be right's next
+        s.handle(b"\x20\x20\x88\x23\x10\xfe\x03\x0f\x59\x00")
+        self.assertEqual(s.battery, {"Left": (79, 89)})
+
     def test_pair_with_slot_30_is_not_guessed(self):
         s = FakeSession()
         self.link(s, LEFT, 0x30, 1)
@@ -533,8 +546,6 @@ class TrayTest(unittest.TestCase):
         self.assertIsNone(tray.Reading.from_results([], 0))
         failed = dict(self.ADAPTER, ok=False, levels={}, message=["connecting...", "no earbuds connected"])
         self.assertIsNone(tray.Reading.from_results([failed], 0))
-        self.assertEqual(tray.problem([failed]), "no earbuds connected")
-        self.assertIn("No adapter", tray.problem([]))
 
     def test_old_reading_leaves_the_panel(self):
         reading = tray.Reading.from_results([self.ADAPTER], 1000)
@@ -549,6 +560,16 @@ class TrayTest(unittest.TestCase):
         self.assertTrue(tray.Reading({"Left": 9, "Right": 9}, None, "case", 60).replaces(full))
         one.when = tray.STALE
         self.assertTrue(one.replaces(full))
+
+    def test_menu_cells(self):
+        reading = tray.Reading({"Left": 61}, 96, "adapter", 0, [])
+        self.assertEqual([reading.cell(n) for n in ("Case", "Left", "Right")],
+                         [(96, "~96%", True), (61, "61%", False), (None, "--", False)])
+        docked = tray.Reading.from_results([self.DOCKED], 0)
+        self.assertEqual([docked.cell(n) for n in ("Case", "Left")],
+                         [(None, "--", False), (93, "~93%", True)])
+        self.assertEqual([tray.battery_look(n)[0] for n in (None, 0, 50, 100)], [0, 0, 0.5, 1])
+        self.assertNotEqual(tray.battery_look(20)[1], tray.battery_look(21)[1])
 
     def test_live_with_one_or_no_earbud(self):
         reading = tray.Reading({"Left": 61, "Right": 76}, 96, "adapter", 0, ["Right"])

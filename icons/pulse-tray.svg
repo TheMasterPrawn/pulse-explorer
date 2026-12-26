@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16" viewBox="0 0 16 16">
+  <defs>
+    <g id="buds">
+      <circle cx="3.9" cy="5" r="3.1"/>
+      <rect x="2.2" y="5" width="2.8" height="8.8" rx="1.4"/>
+      <rect x="6.2" y="3.6" width="1.2" height="2.8" rx="0.6"/>
+      <circle cx="12.1" cy="5" r="3.1"/>
+      <rect x="11" y="5" width="2.8" height="8.8" rx="1.4"/>
+      <rect x="8.6" y="3.6" width="1.2" height="2.8" rx="0.6"/>
+    </g>
+  </defs>
+  <!-- The faint outline keeps it visible on light panels. -->
+  <use xlink:href="#buds" fill="#000000" stroke="#000000" stroke-width="1.2" opacity="0.4"/>
+  <use xlink:href="#buds" fill="#ffffff"/>
+</svg>

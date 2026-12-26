@@ -1,31 +1,44 @@
 #!/usr/bin/env python3
 """Panel icon showing PULSE Explore battery levels (Cinnamon, MATE, Xfce).
 
-Reading through the adapter interrupts sound for a moment, so that only happens when
-"Check now" is clicked. A case plugged in by USB is read every minute; that is harmless.
-With "Live levels" on, one connection stays open instead (pulse-battery --watch).
+Keeps one connection to the adapter open through pulse-battery --watch, because every new
+connection interrupts sound for a moment. A case plugged in by USB is read every minute.
 """
 import json
+import math
 import os
 import signal
 import sys
 import time
 
 import gi
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("XApp", "1.0")
 gi.require_version("Notify", "0.7")
-from gi.repository import Gio, GLib, Gtk, Notify, XApp
+gi.require_foreign("cairo")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Notify, Pango, XApp
 
 APP_ID = "io.github.themasterprawn.PulseTray"
 HERE = os.path.dirname(os.path.realpath(__file__))
-LIVE = os.path.join(GLib.get_user_config_dir(), "pulse-explorer", "live")   # exists when on
+HIDE_LEVELS = os.path.join(GLib.get_user_config_dir(), "pulse-explorer", "hide-panel-levels")
 LOG = os.path.join(GLib.get_user_cache_dir(), "pulse-explorer", "live.log")
 AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "pulse-tray.desktop")
-ICON = "audio-headphones-symbolic"
+ICON = os.path.join(HERE, "icons", "pulse-tray.svg")   # Cinnamon cannot load symbolic ones by path
 CASE_INTERVAL = 60   # seconds between reads of a USB-connected case
 STALE = 3600         # seconds before a reading is no longer shown in the panel
 LOW = 20             # percent
+CSS = b"""
+.pulse { background-color: #0b0e1a; color: #ffffff; border: 1px solid #262b40; padding: 4px 0; }
+.pulse menuitem { color: #ffffff; padding: 7px 16px; }
+.pulse menuitem:hover { background-color: #232a45; color: #ffffff; }
+.pulse menuitem:disabled { color: #8b90a3; }
+.pulse separator { background-color: #262b40; margin: 4px 0; }
+.pulse .card, .pulse .card:hover { background-color: transparent; padding: 10px 16px; }
+.pulse .title { font-size: 115%; font-weight: bold; }
+.pulse .status { color: #a3a8ba; font-size: 90%; }
+.pulse .side { font-weight: bold; }
+"""
 
 
 class Reading:
@@ -51,6 +64,15 @@ class Reading:
                 for side in ("Left", "Right")]
         return text + ([f"Case: ~{self.case}%"] if self.case is not None else [])
 
+    def cell(self, name):
+        """(level or None, text, in use or known) for one battery in the menu."""
+        if name == "Case":
+            return self.case, "--" if self.case is None else f"~{self.case}%", self.case is not None
+        level = self.levels.get(name)
+        if level is None:
+            return None, "--", False
+        return level, ("~" if self.source == "case" else "") + f"{level}%", name in self.connected
+
     def panel(self):
         """Short text for the panel, such as L47% R55%."""
         if not any(side in self.connected for side in self.levels):
@@ -70,17 +92,73 @@ class Reading:
         return now - self.when < STALE
 
 
-def problem(results):
-    """Why there is no reading, in one line."""
-    messages = [r["message"][-1] for r in results if r["message"]]
-    return messages[-1] if messages else "No adapter or USB-connected case found"
+def battery_look(level):
+    """(fill from 0 to 1, colour) of a battery symbol; no fill if the level is unknown."""
+    if level is None:
+        return 0, (1, 1, 1)
+    return max(0, min(level, 100)) / 100, (1, 0.36, 0.32) if level <= LOW else (1, 1, 1)
+
+
+def rounded(cr, x, y, w, h, r):
+    for cx, cy, start in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0),
+                          (x + r, y + h - r, 90), (x + r, y + r, 180)):
+        cr.arc(cx, cy, r, math.radians(start), math.radians(start + 90))
+    cr.close_path()
+
+
+class Cell(Gtk.Box):
+    """One battery: what it belongs to, a battery symbol and the percentage."""
+
+    def __init__(self, name):
+        super().__init__(spacing=6)
+        self.name, self.level = name, None
+        if name == "Case":
+            mark = Gtk.DrawingArea(valign=Gtk.Align.CENTER)
+            mark.set_size_request(18, 12)
+            mark.connect("draw", self.draw_case)
+        else:
+            mark = Gtk.Label(label=name[0])
+            mark.get_style_context().add_class("side")
+        self.symbol = Gtk.DrawingArea(valign=Gtk.Align.CENTER)
+        self.symbol.set_size_request(23, 12)
+        self.symbol.connect("draw", self.draw_battery)
+        self.text = Gtk.Label(xalign=0, width_chars=5)
+        for child in (mark, self.symbol, self.text):
+            self.pack_start(child, False, False, 0)
+
+    def show_level(self, level, text, active):
+        self.level = level
+        self.text.set_label(text)
+        self.set_opacity(1 if active else 0.45)
+        self.set_tooltip_text(f"{self.name}: {text}" + ("" if active else ", not connected"))
+        self.symbol.queue_draw()
+
+    def draw_battery(self, _, cr):
+        fill, colour = battery_look(self.level)
+        cr.set_source_rgb(*colour)
+        cr.set_line_width(1.5)
+        rounded(cr, 0.75, 1.25, 18.5, 9.5, 2.5)
+        cr.stroke()
+        rounded(cr, 20.5, 4, 2, 4, 0.9)
+        cr.fill()
+        if fill:
+            rounded(cr, 2.75, 3.25, max(1.5, 14.5 * fill), 5.5, 0.75)
+            cr.fill()
+
+    def draw_case(self, _, cr):
+        cr.set_source_rgb(1, 1, 1)
+        cr.rectangle(0, 0, 18, 4.4)                # lid and base, with a gap between them
+        cr.rectangle(0, 5.8, 18, 7)
+        cr.clip()
+        rounded(cr, 0.5, 1, 17, 10, 4.5)
+        cr.fill()
 
 
 class Tray(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
         self.icon = None
-        self.reading, self.status, self.busy = None, "Not checked yet", False
+        self.reading, self.status = None, "Connecting, sound drops briefly"
         self.live = None         # the pulse-battery --watch process
         self.warned = set()      # sides already reported as low
 
@@ -89,6 +167,10 @@ class Tray(Gtk.Application):
             return
         self.hold()
         Notify.init("PULSE Explore battery")
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.icon = XApp.StatusIcon()
         self.icon.set_name("pulse-tray")
         self.icon.set_icon_name(ICON)
@@ -96,10 +178,9 @@ class Tray(Gtk.Application):
         self.icon.set_primary_menu(self.menu)
         self.icon.set_secondary_menu(self.menu)
         self.refresh()
+        self.on_reconnect()
         self.read_case()
         GLib.timeout_add_seconds(CASE_INTERVAL, self.read_case)
-        if os.path.exists(LIVE):
-            self.live_item.set_active(True)
 
     def build_menu(self):
         self.menu = Gtk.Menu()
@@ -109,31 +190,61 @@ class Tray(Gtk.Application):
                 item.connect(signal, handler)
             self.menu.append(item)
             return item
-        self.rows = [add(Gtk.MenuItem(label="", sensitive=False)) for _ in range(3)]
-        self.status_row = add(Gtk.MenuItem(label="", sensitive=False))
+        self.build_card()
+        self.menu.append(self.card)
         add(Gtk.SeparatorMenuItem())
-        self.check = add(Gtk.MenuItem(label=""), self.on_check)
-        self.live_item = add(Gtk.CheckMenuItem(label="Live levels (experimental)"),
-                             self.on_live, "toggled")
-        add(Gtk.SeparatorMenuItem())
+        self.reconnect = add(Gtk.MenuItem(label="Reconnect (sound drops briefly)"), self.on_reconnect)
+        self.panel_levels = add(Gtk.CheckMenuItem(label="Show L/R levels in panel",
+                                                  active=not os.path.exists(HIDE_LEVELS)),
+                                self.on_panel_levels, "toggled")
         autostart = Gtk.CheckMenuItem(label="Start at login", active=os.path.exists(AUTOSTART))
         add(autostart, self.on_autostart, "toggled")
         add(Gtk.MenuItem(label="Quit"), self.on_quit)
+        self.style(self.menu, "pulse")
         self.menu.show_all()
+
+    def style(self, widget, name):
+        widget.get_style_context().add_class(name)
+
+    def build_card(self):
+        """The top of the menu: earbuds, status and three batteries."""
+        size = 40
+        scale = self.menu.get_scale_factor()
+        picture = GdkPixbuf.Pixbuf.new_from_file_at_size(ICON, size * scale, size * scale)
+        image = Gtk.Image(valign=Gtk.Align.CENTER)
+        image.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(picture, scale, None))
+        title = Gtk.Label(label="PULSE Explore", xalign=0)
+        self.style(title, "title")
+        self.status_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=34)
+        self.status_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.style(self.status_label, "status")
+        self.cells = {name: Cell(name) for name in ("Case", "Left", "Right")}
+        row = Gtk.Box(spacing=12)
+        for cell in self.cells.values():
+            row.pack_start(cell, False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        for child in (title, self.status_label, row):
+            text.pack_start(child, False, False, 0)
+        box = Gtk.Box(spacing=16)
+        box.pack_start(image, False, False, 0)
+        box.pack_start(text, True, True, 0)
+        self.card = Gtk.MenuItem()
+        self.style(self.card, "card")
+        self.card.add(box)
+        self.card.connect("button-release-event", lambda *_: True)   # not a button: stay open
 
     def refresh(self):
         lines = self.reading.lines() if self.reading else []
-        for i, row in enumerate(self.rows):
-            row.set_label(lines[i] if i < len(lines) else "")
-            row.set_visible(i < len(lines))
-        self.status_row.set_label(self.status)
-        self.check.set_label("Live: updates every minute" if self.live else
-                             "Checking..." if self.busy else "Check now (sound drops briefly)")
-        self.check.set_sensitive(not self.busy and not self.live)
-        self.live_item.set_sensitive(not self.busy)
-        fresh = self.reading and self.reading.fresh(time.time())
-        self.icon.set_label(self.reading.panel() if fresh else "")
+        self.status_label.set_label(self.status)
+        for name, cell in self.cells.items():
+            cell.show_level(*(self.reading.cell(name) if self.reading else (None, "--", False)))
+        self.reconnect.set_visible(self.live is None)
+        levels = self.reading.panel() if self.is_fresh() else ""
+        self.icon.set_label((levels or "L-- R--") if self.panel_levels.get_active() else "")
         self.icon.set_tooltip_text("\n".join(["PULSE Explore", *lines, self.status]))
+
+    def is_fresh(self):
+        return self.reading is not None and self.reading.fresh(time.time())
 
     def run_battery(self, options, done):
         """Run pulse-battery and call done(results). It always finishes its connection."""
@@ -154,55 +265,39 @@ class Tray(Gtk.Application):
             done(results, error)
         process.communicate_utf8_async(None, None, finished)
 
-    def on_check(self, _):
-        if self.busy or self.live:
-            return
-        self.busy = True
-        self.refresh()
-
-        def done(results, error):
-            self.busy = False
-            reading = Reading.from_results(results or [], time.time())
-            if reading:
-                self.accept(reading)
-            else:
-                self.status = f"Last check failed: {error or problem(results)}"
+    def on_reconnect(self, _=None):
+        if self.live is None:
+            self.start_live()
             self.refresh()
-        self.run_battery([], done)
 
     def read_case(self):
         def done(results, _):
             reading = Reading.from_results(results or [], time.time())
-            if reading and not self.busy and reading.replaces(self.reading):
+            if reading and reading.replaces(self.reading):
                 self.accept(reading)
             self.refresh()       # also drops an old level from the panel
-        if not self.busy:
-            self.run_battery(["--case-only"], done)
+        self.run_battery(["--case-only"], done)
         return GLib.SOURCE_CONTINUE
 
     def accept(self, reading):
         self.reading = reading
-        self.status = time.strftime("Checked at %H:%M", time.localtime(reading.when))
+        self.status = time.strftime("Updated at %H:%M", time.localtime(reading.when))
         if reading.source == "adapter":
             low = set(reading.low())
             if low - self.warned:
                 self.notify_low(reading)
             self.warned = low
 
-    def on_live(self, item):
+    def on_panel_levels(self, item):
         try:
             if item.get_active():
-                os.makedirs(os.path.dirname(LIVE), exist_ok=True)
-                open(LIVE, "w").close()
-            elif os.path.exists(LIVE):
-                os.remove(LIVE)
+                if os.path.exists(HIDE_LEVELS):
+                    os.remove(HIDE_LEVELS)
+            else:
+                os.makedirs(os.path.dirname(HIDE_LEVELS), exist_ok=True)
+                open(HIDE_LEVELS, "w").close()
         except OSError:
             pass                 # only means the choice is not remembered
-        if item.get_active():
-            self.start_live()
-        else:
-            self.stop_live()
-            self.status = "Live levels off"
         self.refresh()
 
     def start_live(self):
@@ -214,8 +309,7 @@ class Tray(Gtk.Application):
             self.live = launcher.spawnv(
                 [sys.executable, os.path.join(HERE, "pulse-battery"), "--watch"])
         except (OSError, GLib.Error) as e:
-            self.status = f"Could not start live levels: {e}"
-            GLib.idle_add(self.live_item.set_active, False)
+            self.status = f"Could not start live readings: {e}"
             return
         self.status = "Connecting, sound drops briefly"
         self.next_line(self.live, Gio.DataInputStream.new(self.live.get_stdout_pipe()))
@@ -249,9 +343,8 @@ class Tray(Gtk.Application):
         self.refresh()
 
     def live_ended(self):
-        reason = self.status if self.status.startswith("Gave up") else "Live levels stopped"
+        reason = self.status if self.status.startswith("Gave up") else "Live readings stopped"
         self.live = None
-        self.live_item.set_active(False)
         self.status = reason
         self.refresh()
 
@@ -278,7 +371,7 @@ class Tray(Gtk.Application):
                 command = os.path.join(HERE, "pulse-tray")
                 with open(AUTOSTART, "w", encoding="utf-8") as f:
                     f.write("[Desktop Entry]\nType=Application\nName=PULSE Explore battery\n"
-                            f'Exec="{command}"\nIcon=audio-headphones\n')
+                            f'Exec="{command}"\nIcon={ICON}\n')
             elif os.path.exists(AUTOSTART):
                 os.remove(AUTOSTART)
         except OSError as e:
@@ -287,4 +380,4 @@ class Tray(Gtk.Application):
 
 
 if __name__ == "__main__":
-    sys.exit(Tray().run())
+    sys.exit(Tray().run([]))

@@ -276,6 +276,7 @@ class Session:
         self.log(f"earbud disconnected, {self.links} left, status {payload[:2].hex(' ')}")
         gone_slot = dropped_slot(payload[0]) if payload else None
         self.slots.discard(gone_slot)
+        self.sides.pop(gone_slot, None)     # the slot may go to the other earbud next
         # If the slot is not known, forget both: an earbud that is still linked does not
         # announce itself, so that does no harm.
         gone = [a for a, slot in self.offered.items() if slot == gone_slot]
@@ -308,7 +309,10 @@ class Session:
     def handle_property(self, source, prop, group, data):
         if (prop, group) == (BATTERY, 0xFE) and len(data) == 3:
             # Source 88 is connection slot 10, 90 is slot 20, 98 is slot 30.
-            side = SIDES.get(self.sides.get((source & 0x7F) << 1), f"Earbud {source:02x}")
+            side = SIDES.get(self.sides.get((source & 0x7F) << 1))
+            if side is None:     # sent before its offer; it is asked again once linked
+                self.log(f"battery from {source:02x} ignored, side not known yet")
+                return
             self.battery[side] = (data[0], data[1])
             self.case = data[1]
             self.answered.add(side)

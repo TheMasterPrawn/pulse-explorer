@@ -131,10 +131,12 @@ all three captures. On Linux hardware, see the retest below.
    5. In `tools/decode.py <capture> --all`, find Sony's `00 10` reply for each pair (10+30 and
       20+30, in either order), and anything it sends when one earbud leaves and the other stays.
 2. Add those replies to `audio_config` with tests, and retest on Linux.
-3. Make the tray look more like Sony's app (`docs/sony-app.png`), at least the icon: white
-   earbuds on dark, and case, L and R each with a small battery symbol and percentage. Draw
-   our own icons; do not copy Sony's artwork or the PS Link logo.
-4. Check one earbud alone, and none connected, with plain `pulse-battery`.
+3. The tray always uses live readings, without a menu option, at the user's request. That makes
+   steps 1 and 2 matter: every returning earbud now costs 5 to 10 seconds of sound.
+4. The tray's menu follows the layout of Sony's app (`docs/sony-app.png`) with our own icons;
+   keep it that way, without Sony's artwork or the PS Link logo. Cinnamon shows no icon for a
+   symbolic SVG given by path, so `icons/pulse-tray.svg` is a normal one.
+5. Check one earbud alone, and none connected, with plain `pulse-battery`.
 
 ### Live levels on hardware (2026-12-26)
 
@@ -170,10 +172,17 @@ known one each time; only the pairing has no recorded reply.
 A different 2.06 adapter with its own PULSE Explore earbuds, swapped in while the tray had live
 levels on. The tray connected by itself, both earbuds linked in about 3 seconds without retries,
 and the user hears sound. Its audio offer is the recorded one. Levels were 89 / 89 / 92, so left
-and right are not confirmed for this set, and docking has not been tested with it.
+and right could not be told apart yet.
+
+Docking left, then right, showed the correct side leaving. Both returns got slot `30` and
+reconnected both earbuds, in 8 to 11 seconds: the adapter answered `10 04` (not ready) three
+times. This set is years old and fell from 89 / 89 to 76 / 73 in under 4 minutes; the new set
+lost 2 to 3 points in about the same time.
+
+The user compared the levels with Sony's Windows app and found them "spot on".
 
 Sound continues in both earbuds after "Check now" in the tray (confirmed by the user).
-Without live levels, the tray must not poll the adapter: every connection interrupts sound.
+Never poll the adapter with new connections: each one interrupts sound.
 
 To record another capture on Windows, run `tools/record.cmd` as administrator with the adapter
 unplugged, then plug it in. It uses USBPcap1, the adapter's root hub on this PC, and records

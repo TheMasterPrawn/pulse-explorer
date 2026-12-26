@@ -47,22 +47,19 @@ serial numbers and device addresses, but shows the earbuds' name.
 
 ## Panel icon
 
-`pulse-tray` puts a headphones icon in the panel with both levels, such as `L47% R55%`. Click
-it for all levels, "Check now" and "Start at login". Tested on Cinnamon; it needs GTK 3 and XApp,
-which Linux Mint includes.
+`pulse-tray` puts an earbuds icon in the panel with both levels, such as `L47% R55%`. Click
+it for all levels, "Show L/R levels in panel" (on by default) and "Start at login". Tested on
+Cinnamon; it needs GTK 3 and XApp, which Linux Mint includes.
 
-By default it only connects to the adapter when you click "Check now", because that
-interrupts sound. A
-case plugged in by USB is read every minute, which does not. A level more than an hour old
-is removed from the panel but stays in the menu. A check that finds an earbud at 20% or
-less shows a notification.
+Readings are live: the tray keeps one connection to the adapter open, so sound drops out
+briefly when it starts, and levels then update at least every minute. It shows `--` for an
+earbud that is not connected. An earbud at 20% or less shows a notification.
 
-**Live levels (experimental)**, off by default, keeps one connection open instead: one short
-dropout when it starts, then new levels every minute. Docking and undocking work, but when an
-earbud comes back the tray reconnects both, so the other one may drop out for a few seconds.
-If sound does not come back, switch it off and replug the adapter. It stops by itself after
-repeated failed connections. While it is on, `pulse-battery` cannot use the
-adapter. Its log, without serials or addresses, is `~/.cache/pulse-explorer/live.log`.
+- When an earbud comes back from the case the tray may reconnect both, so sound can stop for
+  5 to 10 seconds. If it does not come back, quit the tray and replug the adapter.
+- After repeated failed connections it stops trying, and "Reconnect" appears in the menu.
+- While it runs, `pulse-battery` cannot use the adapter.
+- Its log, without serials or addresses, is `~/.cache/pulse-explorer/live.log`.
 
 ## Case battery
 
@@ -74,7 +71,7 @@ few days, plug it in and run `./pulse-battery --raw` straight away. In the row s
 ## Files
 
 - `pulse-battery`: the battery script
-- `pulse-tray`: the panel icon; it runs `pulse-battery --json`
+- `pulse-tray`, `icons/`: the panel icon; it runs `pulse-battery --json`
 - `pslink.py`: the connection to a 2.06 adapter
 - `setup.sh`, `70-pulse-explore.rules`: give the logged-in user read and
   write access to the devices
