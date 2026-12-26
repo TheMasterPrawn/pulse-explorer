@@ -76,8 +76,14 @@ def main():
             learn(m[2:6], "ADDR"); learn(m[6:10], "PEER"); learn(m[13:29], "HEADSET")
         if m and not out and m[:2] == b"\x20\x20" and m[4:6] == b"\x0b\xf0" and len(m) >= 28:
             learn(m[20:24], "LINKID")
+    for _, _, out, m in messages:                 # after the announcements, which name these better
         if m and out and m[:4] == b"\x00\x05\x00\x23":
             learn(m[4:8], "ADDR")
+        if m and not out and m[:2] == b"\x20\x20":
+            for prop, group, value in at.properties(m):
+                if (prop, group) == (0x0B, 0xF0):  # link records: addresses even with no earbud
+                    for i in (1, 5, 13, 17, 21, 33):
+                        learn(value[i:i + 4], "LINKADDR")
     def show(m):
         parts = [m]
         for value, label in sorted(masks.items(), key=lambda kv: -len(kv[0])):
@@ -97,7 +103,7 @@ def main():
         stored = next((e[2][5:9] for _, _, o, m in messages if m and not o and m[:2] == b"\x20\x20"
                        for e in at.properties(m) if e[:2] == (0x0B, 0xF0) and len(e[2]) == 0x25), b"")
         ours = at.Messages(serial.hex(), host)
-        for label, group in (("startup", ours.startup()), ("connected", ours.connected(0x10))):
+        for label, group in (("startup", ours.startup()), ("connected", ours.connected(True))):
             for i, m in enumerate(group):
                 known.setdefault(m, f"{label}[{i}]")
         for value, label in list(masks.items()):
@@ -106,7 +112,7 @@ def main():
                     known.setdefault(m, f"accept[{i}] for {label}")
 
     print("\n== control channel (> to adapter, < from adapter)")
-    offer, last, battery = None, collections.Counter(), []
+    offer, last, battery, linked = None, collections.Counter(), [], set()
     sent = set()
     for t, dev, out, m in messages:
         if m is None:
@@ -120,8 +126,10 @@ def main():
                 note = "not sent by pslink"
         elif m[:3] == b"\x18\x82\x03": offer, note = m, f"AUDIO OFFER, {len(m)} bytes"
         elif m[:2] == b"\x18\x01":
-            want = at.audio_config(offer or b"", m)
+            want = at.audio_config(offer or b"", m, linked)
             note = "AUDIO TAIL; pslink would answer: " + (show(want) if want else "nothing (unfamiliar)")
+        elif m[:2] == b"\x10\x08" and offer: linked.add(offer[7])
+        elif m[:2] == b"\x10\x06" and len(m) > 2: linked.discard(at.dropped_slot(m[2]))
         elif len(m) >= 7 and m[:2] == b"\x20\x20" and m[3] == 0x23:
             value = m[7:7 + m[6]]
             note = f"property {m[4]:02x}/{m[5]:02x} = {show(value)}"

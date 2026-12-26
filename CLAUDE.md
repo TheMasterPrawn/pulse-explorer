@@ -53,12 +53,12 @@ The user heard music in both earbuds in capture 1; not recorded for capture 2.
   `18 82 03` offer. Sony's driver accepts both, one at a time.
 - **Battery:** each earbud sends `<own level> <case level> 00`. The two can disagree on the
   case by a few percent.
-- **Who sent it:** byte 3 of a property message is `88` for the first earbud to connect and
-  `90` for the second. That is order, not side.
+- **Who sent it:** byte 3 of a property message gives the connection slot, not the side: `88`
+  is slot `10`, `90` is slot `20`, `98` is slot `30`.
 - **Side:** byte 12 of the offer (counting from 0) is `01` for left and `02` for right. Byte 7
-  is the connection slot, `10` first and `20` second.
+  is the connection slot: `10` then `20` on a fresh start, but see the docking capture below.
 - **Audio reply:** a fixed message for the first earbud and a longer one for the second,
-  identical in both captures. The old version copied the offer instead and got it wrong.
+  identical in both captures (more cases in the docking capture below). The old version copied the offer instead and got it wrong.
 - **`00 05` on accepting** always carried the right earbud's address, also for the left. That
   is also the address in the adapter's own link record (`0b f0`), which `pslink.py` uses.
 - Reads start `20 70`; once both are linked, both earbuds answer.
@@ -68,6 +68,38 @@ connection messages as Sony's driver in the same order (checked before the code 
 `adapter-test` to `pslink.py`). It leaves out what the driver does after linking: writing a
 host record to the earbuds (`01 fe`), updating the link record (`0a f0`, `0b f0`) and the
 authentication (`10 f0`, `11 f0`).
+
+## Docking capture on Windows (2026-12-26, `explore-20993.pcap`)
+
+The user reports sound came back normally each time. What the recording shows, which differs
+a little from the planned rounds:
+
+| Time | Event | Slot in offer | Sony's audio reply |
+|---|---|---|---|
+| 16:59:48 | left connects, alone | 10 | `e2`, codec bytes `02` and `00 80` |
+| 17:00:05 | left docked | | |
+| 17:00:39 | left returns, alone | 20 | `e2`, codec bytes `04` and `01 00` |
+| 17:00:40 | right joins | 10 | `e3`, same as in the first two captures |
+| 17:01:17 | both docked, 20 ms apart | | `00 10 f0 00`, 50 ms after the first left |
+| 17:01:30 | left returns, alone | 30 | `e2`, codec bytes `06` and `01 80` |
+| 17:02:06 | left docked | | |
+| 17:02:25 | right returns, alone | 10 | `e2`, codec bytes `02` and `00 80` |
+| 17:03:40 | left joins | 20 | `e3`, same as above |
+
+- **The reply depends on how many earbuds are linked, not on the slot.** Alone: `e2`, with
+  two values that follow the slot. Joining the other: `e3`, whichever slot came first.
+- The audio part of the offer never changed; only the slot did. The old code failed on slot
+  `30`, and would have sent the wrong reply to a lone earbud in slot `20`.
+- **`10 06`** does carry the slot, in its first byte: `09` is `10`, `11` is `20`, `19` is `30`.
+- `0c f0 .. 17 01` is sent when an earbud links alone, `0c f0 .. 17 03` when the last leaves.
+- Last battery byte on docking: 3, 3 and 3, then 1 for the left.
+- Sony's app about a minute after the last event: case 86%, left 53%, right 60%. The
+  earbuds' last messages were left 55 / case 85 and right 62 / case 80.
+- **Not recorded:** one earbud docking while the other stays linked, and a pair that includes
+  slot `30`. For that pair `pslink.py` sends nothing and reconnects both, as before.
+
+`tools/replay.py` finds the same connection messages in the same order as Sony's driver for
+all three captures. The new replies have **not run on hardware yet**.
 
 ## On hardware, Linux (2026-12-26, adapter-test staying connected 20 seconds)
 
@@ -89,23 +121,17 @@ authentication (`10 f0`, `11 f0`).
 
 ## Next steps
 
-1. Accept a returning earbud without reconnecting both (background below). Do not guess the
-   answer to its audio offer: a wrong one silences an earbud. **On Windows, capture it:**
-   1. Earbuds out of the case, adapter unplugged. Run `tools/record.cmd` as administrator,
-      then plug the adapter into the same port as for the earlier captures.
-   2. Play music, wait 20 seconds, and note the levels in Sony's app.
-   3. Dock both earbuds for 10 seconds, take them out, wait 20 seconds.
-   4. The same with only the left, then with only the right. Note the time of each step and
-      whether the other earbud kept playing. Ctrl+C to stop.
-   5. `python -I tools/decode.py <capture> --all`, and find what follows each `10 06`: the
-      `10 01`, the driver's accept messages, the `18 82 03` offer (byte 7 is the slot, byte 12
-      the side, bytes 44 on the audio part), the `18 01` after it, and the `00 10` answer.
-   6. Compare with `AUDIO_OFFER`, `AUDIO_TAIL` and `AUDIO_CONFIG` in `pslink.py`. Either the
-      slot or the audio part must differ from what is known. Add the recorded answers, with
-      tests, then have the user retest live levels on Linux.
-
-   Later `live.log` files on the Linux PC also show the slot and audio part of the offer.
-2. Check one earbud alone, and none connected, with plain `pulse-battery`.
+1. Retest live levels on Linux with music: dock and undock both, then only the left, then only
+   the right. A returning earbud should now rejoin without "reconnecting" both. `live.log`
+   shows the slots if an offer is still not recognised. Then update the README, which says
+   that both reconnect.
+2. If pairs with slot `30` turn out to be common, capture one on Windows: both out, dock both,
+   take both out. Also dock one while the other keeps playing. Do not guess the audio reply:
+   a wrong one silences an earbud.
+3. Make the tray look more like Sony's app (`docs/sony-app.png`), at least the icon: white
+   earbuds on dark, and case, L and R each with a small battery symbol and percentage. Draw
+   our own icons; do not copy Sony's artwork or the PS Link logo.
+4. Check one earbud alone, and none connected, with plain `pulse-battery`.
 
 ### Live levels on hardware (2026-12-26)
 
@@ -116,8 +142,8 @@ user reports sound came back each time. What `live.log` showed:
   recognise. The session then ends and a new one links both earbuds, 5 to 7 seconds after the
   earbud announced itself. So it works through a full reconnect, not by rejoining.
 - On docking, an earbud sends its battery with last byte 3, then the adapter sends `10 06` with
-  `11 00`, or `09 00` when it was the second to leave. That is not the connection slot, so the
-  code forgets both addresses, which is harmless.
+  `11 00`, or `09 00` when it was the second to leave. The first byte is the
+  connection slot (see the docking capture).
 - `10 08` always carried `10 02`.
 - The adapter did not restart on USB while the connection was held open.
 - A docked earbud's case level jumped (82 to 95), then disagreed with the other earbud's.
@@ -128,9 +154,9 @@ Without live levels, the tray must not poll the adapter: every connection interr
 To record another capture on Windows, run `tools/record.cmd` as administrator with the adapter
 unplugged, then plug it in. It uses USBPcap1, the adapter's root hub on this PC, and records
 only devices plugged in after it starts. `tools/decode.py` prints a capture with identifiers
-masked; `tools/replay.py` compares `pslink.py` with Sony's driver. The first two captures
-are on the Windows PC in `C:\dev\pulse-capture`, not in this repo; `record.cmd` saves new
-ones to `%USERPROFILE%\pulse-capture`.
+masked; `tools/replay.py` compares `pslink.py` with Sony's driver. The three captures
+are on the Windows PC in `C:\dev\pulse-capture`, not in this repo; `tools/record.cmd` saves
+new ones to `%USERPROFILE%\pulse-capture`.
 
 ## Rules for the serial channel
 

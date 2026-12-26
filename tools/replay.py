@@ -17,7 +17,7 @@ clock = [0.0]; at.time.monotonic = lambda: clock[0]
 sent = []
 class S(at.Session):
     def send(self, m): sent.append((clock[0], m))
-s = S(-1, at.Messages(rec[4:20][::-1].hex(), rec[20:24]))
+s = S(-1, at.Messages(rec[4:20][::-1].hex(), rec[20:24]), stay=True)
 clock[0] = msgs[0][0]; s.start = clock[0]
 s.schedule(s.messages.startup(), 0.06, per_link=False)
 def run(until):

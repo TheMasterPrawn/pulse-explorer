@@ -118,7 +118,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(s.error, "an earbud disconnected")
 
     def test_staying_connected_accepts_returning_earbud(self):
-        for status in (b"\x10\x06\x08\x10", b"\x10\x06\x08\x99"):   # slot known or not
+        for status, slots in ((b"\x10\x06\x09\0", {0x20}), (b"\x10\x06\x79\0", {0x10, 0x20})):
             s = FakeSession()
             s.stay = True
             s.handle(RECORD)
@@ -131,11 +131,59 @@ class AdapterTest(unittest.TestCase):
             s.queue.clear()
             s.handle(status)
             self.assertIsNone(s.error)
-            self.assertEqual((s.links, s.answered), (1, set()))
+            self.assertEqual((s.links, s.answered, s.slots), (1, set(), slots))
             self.assertEqual(s.queued(), [pslink.read_property(pslink.BATTERY)])
             s.queue.clear()
             s.handle(b"\x10\x01" + LEFT)
             self.assertEqual(s.queued(), s.messages.accept(LEFT, RIGHT[::-1]))
+            s.queue.clear()
+            s.handle(offer(LEFT, 0x10, 1))
+            s.handle(pslink.AUDIO_TAIL)
+            if len(slots) == 1:
+                self.assertEqual(s.queued(), s.messages.connected(False) + [pslink.AUDIO_BOTH])
+            else:                         # unclear who is still linked: never guess
+                self.assertIn("unfamiliar", s.error)
+
+    def link(self, s, address, slot, side):
+        """Offer and link one earbud; return what the session sends for the offer."""
+        s.queue.clear()
+        s.handle(offer(address, slot, side))
+        s.handle(pslink.AUDIO_TAIL)
+        answer = s.queued()
+        if not s.error:
+            s.handle(b"\x10\x08\x10\x02")
+        return answer
+
+    def test_returns_as_recorded(self):
+        """The order of events in the docking capture of 2026-12-26."""
+        s = FakeSession()
+        s.stay = True
+        alone, both = s.messages.connected(True), s.messages.connected(False)
+        config = pslink.AUDIO_ALONE
+        self.assertEqual(self.link(s, LEFT, 0x10, 1), alone + [config[0x10]])
+        s.queue.clear()
+        s.handle(b"\x10\x06\x09\0")
+        self.assertEqual(s.queued(), s.messages.all_gone())
+        self.assertEqual(self.link(s, LEFT, 0x20, 1), alone + [config[0x20]])
+        self.assertEqual(self.link(s, RIGHT, 0x10, 2), both + [pslink.AUDIO_BOTH])
+        s.queue.clear()
+        s.handle(b"\x10\x06\x09\0")
+        s.queue.clear()
+        s.handle(b"\x10\x06\x11\0")
+        self.assertEqual(s.queued(), s.messages.all_gone() + [pslink.AUDIO_NONE])
+        self.assertEqual(self.link(s, LEFT, 0x30, 1), alone + [config[0x30]])
+        s.handle(b"\x20\x20\x98\x23\x10\xfe\x03\x31\x51\x00")
+        self.assertEqual(s.battery["Left"], (49, 81))
+        s.queue.clear()
+        s.handle(b"\x10\x06\x19\0")
+        self.assertEqual((s.links, s.slots, s.queued()), (0, set(), s.messages.all_gone()))
+        self.assertIsNone(s.error)
+
+    def test_pair_with_slot_30_is_not_guessed(self):
+        s = FakeSession()
+        self.link(s, LEFT, 0x30, 1)
+        self.assertFalse([m for m in self.link(s, RIGHT, 0x10, 2) if m[:2] == b"\0\x10"])
+        self.assertIn("unfamiliar", s.error)
 
     def test_no_link_record_stops(self):
         s = FakeSession()
@@ -161,15 +209,14 @@ class AdapterTest(unittest.TestCase):
         s.handle(pslink.AUDIO_TAIL)
         self.assertIn("before any audio offer", s.error)
         s = FakeSession()
-        for address, slot, side in ((LEFT, 0x10, 1), (RIGHT, 0x20, 2)):
-            s.queue.clear()
-            s.handle(offer(address, slot, side))
-            s.handle(pslink.AUDIO_TAIL)
-            self.assertIsNone(s.error)
-            self.assertEqual(s.queued(), s.messages.connected(slot) + [pslink.AUDIO_CONFIG[slot]])
+        self.assertEqual(self.link(s, LEFT, 0x10, 1),
+                         s.messages.connected(True) + [pslink.AUDIO_ALONE[0x10]])
+        self.assertEqual(self.link(s, RIGHT, 0x20, 2),
+                         s.messages.connected(False) + [pslink.AUDIO_BOTH])
+        self.assertIsNone(s.error)
         good = offer(LEFT, 0x10, 1)
         for bad, tail in ((good[:50], pslink.AUDIO_TAIL), (good[:-1] + b"\0", pslink.AUDIO_TAIL),
-                          (offer(LEFT, 0x30, 1), pslink.AUDIO_TAIL), (good, b"\x18\x01\1\2\3\4")):
+                          (offer(LEFT, 0x40, 1), pslink.AUDIO_TAIL), (good, b"\x18\x01\1\2\3\4")):
             s = FakeSession()
             s.handle(bad)
             s.handle(tail)
@@ -258,7 +305,7 @@ class FakeAdapter(threading.Thread):
             address, side, _ = self.earbuds[self.linked]
             self.tell(offer(address, 0x10 << self.linked, side))
             self.tell(pslink.AUDIO_TAIL)
-        elif m[:2] == b"\0\x10":
+        elif m[:2] == b"\0\x10" and m != pslink.AUDIO_NONE:
             self.linked += 1
             self.tell(b"\x10\x08\x10\x02")
             self.announce()
@@ -300,7 +347,7 @@ class LinkBatteryTest(unittest.TestCase):
         self.assertIn("Left:  61%\n  Right: 76%\n  Case:  ~96%", out)
         self.assertNotIn("stopped early", out)
         self.assertEqual([m for m in fake.got if m[:2] == b"\0\x10"],
-                         [pslink.AUDIO_CONFIG[0x10], pslink.AUDIO_CONFIG[0x20]])
+                         [pslink.AUDIO_ALONE[0x10], pslink.AUDIO_BOTH])
 
     def test_one_earbud(self):
         code, out, _ = self.with_adapter([(LEFT, 1, 61)])
@@ -344,8 +391,8 @@ class LinkBatteryTest(unittest.TestCase):
             if both and not docked:
                 docked.append(len(states))
                 fake.linked = 0
-                fake.tell(b"\x10\x06\x08\x10")
-                fake.tell(b"\x10\x06\x08\x20")
+                fake.tell(b"\x10\x06\x09\0")
+                fake.tell(b"\x10\x06\x11\0")
                 fake.announce()
                 return False
             return both and any(not s["connected"] for s in states[docked[0]:])

@@ -25,11 +25,15 @@ SIDES = {1: "Left", 2: "Right"}
 # Audio setup as recorded. Only sent if the earbud's offer is exactly the recorded one.
 AUDIO_OFFER = bytes.fromhex("f200442802010a0004508202040800804382")
 AUDIO_TAIL = bytes.fromhex("180111340800")
-AUDIO_CODEC = bytes.fromhex("04042802010a0040508202040800804382113408")
-AUDIO_CONFIG = {   # by connection slot: first and second earbud to connect
-    0x10: b"\x00\x10\xe2" + AUDIO_CODEC + b"\x00",
-    0x20: b"\x00\x10\xe3" + AUDIO_CODEC + bytes.fromhex("010042804010e0844d0200"),
+AUDIO_ALONE = {    # no other earbud linked: by connection slot
+    0x10: bytes.fromhex("0010e204042802010a004050820204080080438211340800"),
+    0x20: bytes.fromhex("0010e204042804010a004050820204080100438211340800"),
+    0x30: bytes.fromhex("0010e204042806010a004050820204080180438211340800"),
 }
+# The other earbud is linked: the same for either order, but only recorded for slots 10 and 20.
+AUDIO_BOTH = bytes.fromhex("0010e304042802010a0040508202040800804382113408010042804010e0844d0200")
+AUDIO_NONE = bytes.fromhex("0010f000")   # both earbuds left at once
+AUDIO_DELAY = 0.05
 ACK_PROPERTY = b"\x30\x01"
 
 
@@ -86,16 +90,28 @@ class Messages:
         h = bytes.fromhex
         return [h("00050023") + stored + self.record(0), h("0006") + address + b"\0"]
 
-    def connected(self, slot):
-        first_only = [bytes.fromhex("20000000520cf003001701")] if slot == 0x10 else []
-        return [bytes.fromhex("100300")] + first_only
+    def connected(self, alone):
+        """alone: no other earbud is linked."""
+        return [bytes.fromhex("100300")] + ([bytes.fromhex("20000000520cf003001701")] if alone else [])
+
+    def all_gone(self):
+        return [bytes.fromhex("20000000520cf003001703")]
 
 
-def audio_config(offer, tail):
-    """Recorded answer to an earbud's audio offer; None if the offer is unfamiliar."""
-    if len(offer) != 62 or offer[44:] != AUDIO_OFFER or tail != AUDIO_TAIL:
+def audio_config(offer, tail, linked):
+    """Recorded answer to an earbud's audio offer; None if there is no recording of it.
+
+    linked: connection slots of the earbuds already linked, or None if not known."""
+    if len(offer) != 62 or offer[44:] != AUDIO_OFFER or tail != AUDIO_TAIL or linked is None:
         return None
-    return AUDIO_CONFIG.get(offer[7])
+    if not linked:
+        return AUDIO_ALONE.get(offer[7])
+    return AUDIO_BOTH if sorted([*linked, offer[7]]) == [0x10, 0x20] else None
+
+
+def dropped_slot(status):
+    """Connection slot in a disconnect message's first byte: 09 is slot 10, 11 is 20, 19 is 30."""
+    return (status & 0x7E) << 1
 
 
 def properties(message):
@@ -163,6 +179,8 @@ class Session:
         self.sides = {}          # connection slot -> side number
         self.offered = {}        # address -> connection slot, once it made an audio offer
         self.links = 0
+        self.slots = set()       # connection slots of the linked earbuds
+        self.unpaired_at = None  # when one of two linked earbuds left
         self.linked_at = None
         self.battery = {}        # side name -> (own level, case level)
         self.case = None         # latest case level from either earbud
@@ -200,17 +218,19 @@ class Session:
                 return
             self.offered[m[3:7]] = m[7]
             self.sides[m[7]] = m[12]
-            self.schedule(self.messages.connected(m[7]), 0)
+            self.schedule(self.messages.connected(not self.links), 0)
         elif m[:2] == b"\x18\x01":
-            config = audio_config(self.offer or b"", m)
+            linked = self.slots if len(self.slots) == self.links else None
+            config = audio_config(self.offer or b"", m, linked)
             if self.offer is None:
                 self.error = "audio configuration arrived before any audio offer"
             elif config is None:
                 self.error = "unfamiliar audio offer"
-                self.log(f"offer: slot {self.offer[7]:02x}, audio part "    # no identifiers here
+                self.log(f"offer: slot {self.offer[7]:02x}, linked "        # no identifiers here
+                         f"{bytes(sorted(self.slots)).hex(' ') or 'none'}, audio part "
                          f"{self.offer[44:].hex()}, then {m.hex()}")
             else:
-                self.schedule([config], 0, delay=0.05)
+                self.schedule([config], 0, delay=AUDIO_DELAY)
         elif len(m) >= 7 and m[:2] == b"\x20\x20" and m[3] == 0x23:
             self.send(ACK_PROPERTY)
             for prop, group, data in properties(m):
@@ -240,6 +260,8 @@ class Session:
             self.queue = [item for item in self.queue if not item[2]]
         elif kind == 0x08:
             self.links += 1
+            if self.offer:
+                self.slots.add(self.offer[7])
             self.linked_at = time.monotonic()
             self.log(f"earbud {self.links} of 2 linked, status {payload[:2].hex(' ')}")
             self.schedule([read_property(NAME)] if self.links == 1 else [], 0)
@@ -249,16 +271,27 @@ class Session:
 
     def dropped(self, payload):
         """One linked earbud went away; be ready to accept it again."""
+        now = time.monotonic()
         self.links -= 1
         self.log(f"earbud disconnected, {self.links} left, status {payload[:2].hex(' ')}")
-        # The last byte looks like the connection slot. If not, forget both: an earbud that
-        # is still linked does not announce itself, so that does no harm.
-        gone = [a for a, slot in self.offered.items() if payload[1:2] == bytes((slot,))]
+        gone_slot = dropped_slot(payload[0]) if payload else None
+        self.slots.discard(gone_slot)
+        # If the slot is not known, forget both: an earbud that is still linked does not
+        # announce itself, so that does no harm.
+        gone = [a for a, slot in self.offered.items() if slot == gone_slot]
         for address in gone or list(self.offered):
             del self.offered[address]
         self.answered.clear()    # whoever is left answers the next read
         if self.links:
+            self.unpaired_at = now
             self.schedule([read_property(BATTERY)], 0, delay=0.5)
+            return
+        # As Sony's driver does. What it sends when one earbud stays linked is not recorded.
+        self.slots.clear()
+        self.schedule(self.messages.all_gone(), 0)
+        if self.unpaired_at is not None and now - self.unpaired_at < AUDIO_DELAY:
+            self.schedule([AUDIO_NONE], 0, delay=self.unpaired_at + AUDIO_DELAY - now)
+        self.unpaired_at = None
 
     def announced(self, address):
         """Accept each earbud, one at a time. They repeat this until connected."""
@@ -274,7 +307,7 @@ class Session:
 
     def handle_property(self, source, prop, group, data):
         if (prop, group) == (BATTERY, 0xFE) and len(data) == 3:
-            # Source 88 is the first earbud to connect (slot 10), 90 the second (slot 20).
+            # Source 88 is connection slot 10, 90 is slot 20, 98 is slot 30.
             side = SIDES.get(self.sides.get((source & 0x7F) << 1), f"Earbud {source:02x}")
             self.battery[side] = (data[0], data[1])
             self.case = data[1]
