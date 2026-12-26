@@ -130,7 +130,7 @@ def show_link():
         print(f"  {e}")
         return {}, None
     except PermissionError as e:
-        print(f"  no permission to open {e.filename}; run ./setup.sh")
+        print(f"  no permission to open {e.filename}; run install.sh")
         return {}, None
     except OSError as e:
         print("  the adapter is in use by another program (pulse-tray?)" if e.errno == errno.EBUSY
@@ -168,7 +168,7 @@ def watch(emit, stopped, log):
         except (pslink.LinkError, OSError) as e:   # nothing was sent, so keep trying
             report_state("waiting", message=str(e) if isinstance(e, pslink.LinkError) else
                          "The adapter is in use by another program" if e.errno == errno.EBUSY else
-                         "No permission to open the adapter; run ./setup.sh"
+                         "No permission to open the adapter; run install.sh"
                          if isinstance(e, PermissionError) else f"Could not open the adapter: {e}")
             time.sleep(RETRY)
             continue

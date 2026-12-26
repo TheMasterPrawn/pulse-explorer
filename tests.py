@@ -511,7 +511,7 @@ class LinkBatteryTest(unittest.TestCase):
                          (0, {"Left": 61, "Right": 76}, 96))
 
     def test_open_failures(self):
-        for error, text in ((PermissionError(errno.EACCES, "x", "/dev/x"), "run ./setup.sh"),
+        for error, text in ((PermissionError(errno.EACCES, "x", "/dev/x"), "run install.sh"),
                             (OSError(errno.EBUSY, "x"), "in use by another program")):
             code, out = self.run_main(find_adapter=lambda: ("/dev/x", SERIAL),
                                       open_port=mock.Mock(side_effect=error))

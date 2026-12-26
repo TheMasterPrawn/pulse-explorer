@@ -1,6 +1,52 @@
 # PULSE Explore battery on Linux
 
-Battery levels for Sony PULSE Explore earbuds. Python standard library only.
+See the battery levels of your Sony PULSE Explore earbuds in the Linux panel: left, right
+and case.
+
+![The panel icon showing L47% R55%, and its menu with case, left and right levels](docs/tray.png)
+
+## Install
+
+**You need** PULSE Explore earbuds, their PlayStation Link USB adapter with firmware 2.06, and
+Linux Mint with the Cinnamon desktop. Ubuntu or Debian with Cinnamon, MATE or Xfce may work
+too, but has not been tried. The adapter's firmware is checked for you.
+
+1. **[Download the ZIP file](https://github.com/TheMasterPrawn/pulse-explorer/archive/refs/heads/main.zip)**
+   and extract it: right-click it in your Downloads folder and choose *Extract Here*.
+2. Open the new `pulse-explorer-main` folder, right-click an empty space and choose
+   *Open in Terminal*.
+3. Type this, press Enter, and give your password when asked. You may not see the
+   password as you type; that is normal.
+
+       bash install.sh
+
+4. Plug in the adapter and take both earbuds out of the case.
+5. Open **PULSE Explore battery** from your applications menu. The earbuds icon appears in the
+   panel, and the levels follow within about 10 seconds. Sound drops out briefly.
+6. To have it there every time, click the icon and tick **Start at login**.
+
+**To update,** choose *Quit* in the icon's menu, then download and install it again the same way.
+
+**To remove it,** download it again if you deleted the folder, and run
+`bash install.sh --uninstall` in step 3.
+
+### If something is wrong
+
+| What you see | What to do |
+|---|---|
+| `L-- R--` and "Waiting for the earbuds" | Take the earbuds out of the case and check that they play sound |
+| "Expected one PS Link adapter serial port, found 0" | Plug in the adapter, or try another USB port |
+| "Adapter firmware is ..., not 0206" | The panel icon only works with firmware 2.06. Sony's PlayStation Link app for Windows may offer an update |
+| "No permission to open the adapter" | Unplug the adapter and plug it back in. If that does not help, run the installer again |
+| "Gave up" and a *Reconnect* item | Unplug the adapter, plug it back in, then choose *Reconnect* |
+| No sound in one or both earbuds | Choose *Quit*, then unplug the adapter and plug it back in |
+
+Still stuck? Open an [issue](https://github.com/TheMasterPrawn/pulse-explorer/issues) and include
+the file `.cache/pulse-explorer/live.log` from your home folder
+(press Ctrl+H to see hidden folders). It leaves out serial numbers and
+device addresses, but includes the earbuds' name.
+
+## What works
 
 | | Status |
 |---|---|
@@ -9,13 +55,14 @@ Battery levels for Sony PULSE Explore earbuds. Python standard library only.
 | Earbuds in use, adapter firmware 2.06 | Works, with a brief sound dropout; see "Firmware 2.06" |
 | The case's own battery | Works through a 2.06 adapter; unconfirmed over USB, see "Case battery" |
 
-## Everyday use
+## In a terminal
 
-    ./setup.sh           # once: installs the udev rule, asks for sudo
-    ./pulse-battery      # show levels
-    ./pulse-tray &       # panel icon, see "Panel icon"
+Run these in the downloaded folder, after installing:
+
+    ./pulse-battery         # show levels once
     ./pulse-battery --raw   # also dump the report, device ID bytes hidden
     ./pulse-battery --json  # for other programs; --case-only never touches the adapter
+    ./pulse-tray &          # the panel icon
 
 Through the case or older adapter firmware it only reads, and levels come in 16 steps, so
 they are good to about 7%. They can be stale or too high just after docking or while charging.
@@ -71,16 +118,15 @@ few days, plug it in and run `./pulse-battery --raw` straight away. In the row s
 ## Files
 
 - `pulse-battery`: the battery script
-- `pulse-tray`, `icons/`: the panel icon; it runs `pulse-battery --json`
+- `pulse-tray`, `icons/`: the panel icon; it runs `pulse-battery --watch`
 - `pslink.py`: the connection to a 2.06 adapter
-- `setup.sh`, `70-pulse-explore.rules`: give the logged-in user read and
+- `install.sh`: installs or removes the app
+- `70-pulse-explore.rules`: gives the logged-in user read and
   write access to the devices
 - `adapter-test`: the diagnostic above
 - `tools/`: record and decode USB captures of Sony's Windows driver
 - `CLAUDE.md`: findings so far, open questions and next steps
 - `tests.py`: offline tests, no hardware needed: `python3 tests.py`
-
-To undo the setup: `sudo rm /etc/udev/rules.d/70-pulse-explore.rules`, then replug.
 
 ## Credits
 
@@ -91,5 +137,4 @@ To undo the setup: `sudo rm /etc/udev/rules.d/70-pulse-explore.rules`, then repl
 ## License
 
 MIT, see `LICENSE`. Code ported from Earshot keeps its own MIT notice in
-`THIRD_PARTY_NOTICES.md`. `docs/sony-app.png` is a screenshot of Sony's app, included for
-reference only; the license does not cover it. This project is not affiliated with Sony.
+`THIRD_PARTY_NOTICES.md`. This project is not affiliated with Sony.

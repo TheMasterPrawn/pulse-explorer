@@ -133,7 +133,7 @@ all three captures. On Linux hardware, see the retest below.
 2. Add those replies to `audio_config` with tests, and retest on Linux.
 3. The tray always uses live readings, without a menu option, at the user's request. That makes
    steps 1 and 2 matter: every returning earbud now costs 5 to 10 seconds of sound.
-4. The tray's menu follows the layout of Sony's app (`docs/sony-app.png`) with our own icons;
+4. The tray's menu follows the layout of Sony's app with our own icons;
    keep it that way, without Sony's artwork or the PS Link logo. Cinnamon shows no icon for a
    symbolic SVG given by path, so `icons/pulse-tray.svg` is a normal one.
 5. Check one earbud alone, and none connected, with plain `pulse-battery`.
