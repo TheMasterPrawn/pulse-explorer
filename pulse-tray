@@ -208,6 +208,7 @@ class Tray(Gtk.Application):
     def start_live(self):
         try:
             os.makedirs(os.path.dirname(LOG), exist_ok=True)
+            open(LOG, "w").close()       # the launcher does not empty it
             launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE)
             launcher.set_stderr_file_path(LOG)
             self.live = launcher.spawnv(

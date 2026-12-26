@@ -99,7 +99,7 @@ a little from the planned rounds:
   slot `30`. For that pair `pslink.py` sends nothing and reconnects both, as before.
 
 `tools/replay.py` finds the same connection messages in the same order as Sony's driver for
-all three captures. The new replies have **not run on hardware yet**.
+all three captures. On Linux hardware, see the retest below.
 
 ## On hardware, Linux (2026-12-26, adapter-test staying connected 20 seconds)
 
@@ -121,13 +121,16 @@ all three captures. The new replies have **not run on hardware yet**.
 
 ## Next steps
 
-1. Retest live levels on Linux with music: dock and undock both, then only the left, then only
-   the right. A returning earbud should now rejoin without "reconnecting" both. `live.log`
-   shows the slots if an offer is still not recognised. Then update the README, which says
-   that both reconnect.
-2. If pairs with slot `30` turn out to be common, capture one on Windows: both out, dock both,
-   take both out. Also dock one while the other keeps playing. Do not guess the audio reply:
-   a wrong one silences an earbud.
+1. **Capture pairs that include slot `30` on Windows.** On Linux this is what happens on every
+   return, so both earbuds still get reconnected (see the retest below). Do not guess the
+   audio reply: a wrong one silences an earbud. With music playing and 20 seconds between steps:
+   1. Start `tools/record.cmd`, plug in the adapter, and have **both** earbuds out and playing.
+   2. Dock only the left for 10 seconds while the right **stays out and playing**. Take it out.
+   3. The same with only the right, while the left stays out and playing.
+   4. Dock both for 10 seconds, then take both out together. Repeat this once.
+   5. In `tools/decode.py <capture> --all`, find Sony's `00 10` reply for each pair (10+30 and
+      20+30, in either order), and anything it sends when one earbud leaves and the other stays.
+2. Add those replies to `audio_config` with tests, and retest on Linux.
 3. Make the tray look more like Sony's app (`docs/sony-app.png`), at least the icon: white
    earbuds on dark, and case, L and R each with a small battery symbol and percentage. Draw
    our own icons; do not copy Sony's artwork or the PS Link logo.
@@ -147,6 +150,20 @@ user reports sound came back each time. What `live.log` showed:
 - `10 08` always carried `10 02`.
 - The adapter did not restart on USB while the connection was held open.
 - A docked earbud's case level jumped (82 to 95), then disagreed with the other earbud's.
+
+### Retest with the docking-capture replies (2026-12-26, 17:11)
+
+Sound came back each time, but all three returns still ended in a full reconnect of about 5
+seconds. The user heard both earbuds stop, then come back one shortly after the other.
+
+| Step | Returning earbud's slot | Slot already linked |
+|---|---|---|
+| Both docked, both out | 10 (the second one out) | 30 |
+| Left docked, left out | 30 | 20 |
+| Right docked, right out | 30 | 10 |
+
+A lone earbud in slot `30` linked with its recorded reply. The audio part of the offer was the
+known one each time; only the pairing has no recorded reply.
 
 Sound continues in both earbuds after "Check now" in the tray (confirmed by the user).
 Without live levels, the tray must not poll the adapter: every connection interrupts sound.
