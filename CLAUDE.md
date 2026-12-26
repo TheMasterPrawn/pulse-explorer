@@ -36,9 +36,10 @@ The last two disagree on the left earbud. Unexplained: the app may have been sho
 reading, or the earbud may have been charged in between.
 
 Other values in that last run: property 0x16 = 0f (mic level, per Earshot), 0x1a = 00,
-0x00 = 32 bytes. `adapter-test` now tries to decode 0x00 as a list of supported properties.
-It has been run since, but that output has not been seen; ask the user for the
-`property 00/fe` line.
+0x00 = 32 bytes. A later run reported 0x00 as "not a support list", so it is probably not a
+plain bitmap of supported properties. Not fully ruled out: the check in
+`supported_properties` also requires 0x11 and 0x14, which the Explore has not been seen to
+answer. Its meaning is unknown.
 
 ## Guesses, not confirmed
 
