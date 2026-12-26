@@ -150,7 +150,7 @@ def show_link():
 
 def watch(emit, stopped, log):
     """Stay connected to a 2.06 adapter. Calls emit(state) on every change until stopped()."""
-    levels, case, failures, drops, last = {}, None, 0, [], None
+    levels, case, failures, drops, last, adapter = {}, None, 0, [], None, None
 
     def report_state(status, connected=(), message="", force=False):
         nonlocal last
@@ -172,6 +172,8 @@ def watch(emit, stopped, log):
                          if isinstance(e, PermissionError) else f"Could not open the adapter: {e}")
             time.sleep(RETRY)
             continue
+        if serial != adapter:       # another set of earbuds: forget the old levels
+            levels, case, adapter = {}, None, serial
         session = pslink.Session(fd, pslink.Messages(serial, pslink.host_id(serial)), stay=True)
         session.log = log
         log("connecting")

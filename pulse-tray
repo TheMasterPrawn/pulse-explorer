@@ -240,7 +240,10 @@ class Tray(Gtk.Application):
             self.accept(Reading(state["levels"], state["case"], "adapter", time.time(),
                                 state["connected"]))
         elif self.reading and self.reading.source == "adapter":
-            self.reading.connected = []
+            if state["levels"]:
+                self.reading.connected = []
+            else:                # just started, or another adapter
+                self.reading = None
         if state["message"]:
             self.status = state["message"]
         self.refresh()

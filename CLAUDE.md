@@ -165,6 +165,13 @@ seconds. The user heard both earbuds stop, then come back one shortly after the 
 A lone earbud in slot `30` linked with its recorded reply. The audio part of the offer was the
 known one each time; only the pairing has no recorded reply.
 
+### Second set (2026-12-26, 17:16)
+
+A different 2.06 adapter with its own PULSE Explore earbuds, swapped in while the tray had live
+levels on. The tray connected by itself, both earbuds linked in about 3 seconds without retries,
+and the user hears sound. Its audio offer is the recorded one. Levels were 89 / 89 / 92, so left
+and right are not confirmed for this set, and docking has not been tested with it.
+
 Sound continues in both earbuds after "Check now" in the tray (confirmed by the user).
 Without live levels, the tray must not poll the adapter: every connection interrupts sound.
 

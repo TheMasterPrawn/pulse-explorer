@@ -458,6 +458,22 @@ class LinkBatteryTest(unittest.TestCase):
         result, _ = self.watch(lambda states: len(opened) > 3, find, MAX_DROPS=2, STEADY=0)
         self.assertTrue(result)
 
+    def test_watch_forgets_levels_of_another_adapter(self):
+        first = FakeAdapter([(RIGHT, 2, 76), (LEFT, 1, 61)])
+        second = FakeAdapter([(LEFT, 1, 89)])
+        first.start()
+        second.start()
+        other = SERIAL[:-1] + "e"
+        swapped = []
+
+        def step(states):
+            if len(states[-1]["levels"]) == 2 and not swapped:
+                swapped.append(len(states))
+                first.tell(b"\x18\x82\x03\0")          # ends the first connection
+            return states[-1]["levels"].get("Left") == 89
+        _, states = self.watch(step, lambda: (second.path, other) if swapped else (first.path, SERIAL))
+        self.assertEqual(states[-1]["levels"], {"Left": 89})
+
     def test_watch_waits_for_adapter(self):
         find = mock.Mock(side_effect=pslink.LinkError("none"))
         result, states = self.watch(lambda states: find.call_count >= 1, find)
