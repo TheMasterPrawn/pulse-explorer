@@ -9,8 +9,8 @@ personal details. Captures belong outside this folder.
 ## Goal
 
 Left, right and case battery levels for PULSE Explore on Linux, through a PS Link adapter
-(054c:0ecc) on firmware 2.06. That firmware has no HID report 0xB0, so `pulse-battery`
-only works there through the case on USB (054c:0ed0).
+(054c:0ecc) on firmware 2.06. That firmware has no HID report 0xB0, so
+`pulse-battery` connects over the serial channel instead (`pslink.py`).
 
 ## Established
 
@@ -60,37 +60,46 @@ The user heard music in both earbuds in capture 1; not recorded for capture 2.
 - **Audio reply:** a fixed message for the first earbud and a longer one for the second,
   identical in both captures. The old version copied the offer instead and got it wrong.
 - **`00 05` on accepting** always carried the right earbud's address, also for the left. That
-  is also the address in the adapter's own link record (`0b f0`), which `adapter-test` uses.
+  is also the address in the adapter's own link record (`0b f0`), which `pslink.py` uses.
 - Reads start `20 70`; once both are linked, both earbuds answer.
 
-`adapter-test` now does all this. Fed the adapter's side of both captures, it sends the same
-connection messages as Sony's driver in the same order. **It has not run on hardware yet.**
-It leaves out what the driver does after linking: writing a host record to the earbuds
-(`01 fe`), updating the link record (`0a f0`, `0b f0`) and the authentication (`10 f0`,
-`11 f0`).
+`pslink.py` does all this. Fed the adapter's side of both captures, it sent the same
+connection messages as Sony's driver in the same order (checked before the code moved from
+`adapter-test` to `pslink.py`). It leaves out what the driver does after linking: writing a
+host record to the earbuds (`01 fe`), updating the link record (`0a f0`, `0b f0`) and the
+authentication (`10 f0`, `11 f0`).
+
+## On hardware, Linux (2026-12-26, adapter-test staying connected 20 seconds)
+
+- Both earbuds link in about 2.5 seconds. Each loses sound for under a second, then both keep
+  playing, also after the script exits.
+- A second run without replugging works.
+- After a run, docking both earbuds and taking them out made the adapter restart itself on USB
+  (gone 1.2 seconds, 28 seconds after the script ended). Sound came back in both. Seen once.
+- Levels: left 63, right 77, case 96; a few minutes later 61, 76, 96.
+- When docked, the earbuds sent battery messages unasked: right 76/96 with last byte 3, left
+  61/88 with last byte 1. Otherwise the last byte is 0.
 
 ## Guesses, not confirmed
 
-- The silent earbud came from accepting only the first one. The next run will show it.
-- Sound carries on after `adapter-test` exits. Unknown; the adapter stays in driver mode.
+- The last battery byte shows docked or charging status.
 - Byte 43 of the case's 0xB0 report is the case level. It read 0f in every raw sample on
   2026-12-26, in line with the app's 100%, but could be a constant.
 - Case readings just after docking are unreliable: they rose from 80% to 93% in 90 seconds.
 
 ## Next steps
 
-1. Run `adapter-test` on Linux with music playing. Note whether both earbuds play during the
-   20 seconds it stays connected, and whether they still do after it exits.
-2. If both keep playing: add 2.06 support to `pulse-battery`.
-3. If not: compare with the messages left out above.
+1. Run `pulse-battery` itself on hardware: it exits about half a second after both earbuds
+   answer, much sooner than `adapter-test`. Check that sound continues.
+2. Check one earbud alone, and none connected.
 
 To record another capture on Windows, run `tools/record.cmd` as administrator with the adapter
 unplugged, then plug it in. It uses USBPcap1, the adapter's root hub on this PC, and records
 only devices plugged in after it starts. `tools/decode.py` prints a capture with identifiers
-masked; `tools/replay.py` compares `adapter-test` with Sony's driver. The two captures are on
+masked; `tools/replay.py` compares `pslink.py` with Sony's driver. The two captures are on
 the Windows PC in `C:\dev\pulse-capture`, not in this repo.
 
-## Rules for adapter-test
+## Rules for the serial channel
 
 - Only send messages seen in a capture of Sony's driver, or property reads. Never send
   firmware, volume, EQ or other setting commands.
@@ -101,7 +110,8 @@ the Windows PC in `C:\dev\pulse-capture`, not in this repo.
 
 - The scripts and `tests.py` are Linux-only (`fcntl`, `termios`). On Windows, use WSL for
   the tests: `python3 tests.py`. They need no hardware.
-- `adapter-test` needs sudo and a typed `yes`, so the user runs it.
+- `pulse-battery` and `adapter-test` interrupt sound, so let the user run them. `adapter-test
+  --check` sends nothing.
 - A fresh clone does not carry over the git identity. To keep a real name and email out of
   commits, set `user.name` to `TheMasterPrawn` and `user.email` to
   `7848415+TheMasterPrawn@users.noreply.github.com` for this repo.

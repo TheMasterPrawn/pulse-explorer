@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Offline tests: no hardware needed, nothing is sent to any device."""
 import contextlib
+import errno
 import importlib.machinery
 import importlib.util
 import io
 import os
+import pty
 import random
 import sys
 import termios
+import threading
 import unittest
 from unittest import mock
 
@@ -23,6 +26,8 @@ def load(filename):
     return module
 
 
+sys.path.insert(0, HERE)
+import pslink
 battery, adapter = load("pulse-battery"), load("adapter-test")
 SERIAL = "00010203-0405-0607-0809-0a0b0c0d0e0f"   # made up
 
@@ -57,9 +62,9 @@ class BatteryTest(unittest.TestCase):
             self.assertEqual(stop.exception.code, 1)
 
 
-class FakeSession(adapter.Session):
+class FakeSession(pslink.Session):
     def __init__(self):
-        super().__init__(-1, adapter.Messages(SERIAL, b"\1\2\3\4"))
+        super().__init__(-1, pslink.Messages(SERIAL, b"\1\2\3\4"))
         self.sent = []
 
     def send(self, message):
@@ -78,7 +83,7 @@ RECORD = b"\x20\x20\x00\x23\x0a\xf0\x02\x03\x00\x0b\xf0\x25\x01" + bytes(4) + RI
 
 def offer(address, slot, side):
     return (b"\x18\x82\x03" + address + bytes((slot,)) + bytes(4) + bytes((side,)) + bytes(31)
-            + adapter.AUDIO_OFFER)
+            + pslink.AUDIO_OFFER)
 
 
 class AdapterTest(unittest.TestCase):
@@ -86,9 +91,9 @@ class AdapterTest(unittest.TestCase):
         rng = random.Random(1)
         for n in list(range(600)):
             for data in (bytes(rng.choice((0, 1, 255)) for _ in range(n)), b"\1" * n):
-                frame = adapter.cobs_frame(data)
+                frame = pslink.cobs_frame(data)
                 self.assertEqual(frame.index(0), len(frame) - 1)
-                self.assertEqual(adapter.cobs_decode(frame[:-1]), data)
+                self.assertEqual(pslink.cobs_decode(frame[:-1]), data)
 
     def test_disconnect_before_link_keeps_startup_and_waits(self):
         s = FakeSession()
@@ -100,7 +105,7 @@ class AdapterTest(unittest.TestCase):
         s.handle(b"\x10\x06\x08\x10")
         self.assertIsNone(s.error)
         self.assertEqual(s.queued(), startup)
-        self.assertEqual(s.sent, [adapter.ACK_PROPERTY, b"\x10\x01\0", b"\x10\x06\0"])
+        self.assertEqual(s.sent, [pslink.ACK_PROPERTY, b"\x10\x01\0", b"\x10\x06\0"])
         s.handle(b"\x10\x01" + LEFT)
         self.assertEqual(len(s.queue), len(startup) + 2)
 
@@ -131,18 +136,18 @@ class AdapterTest(unittest.TestCase):
 
     def test_audio_offer(self):
         s = FakeSession()
-        s.handle(adapter.AUDIO_TAIL)
+        s.handle(pslink.AUDIO_TAIL)
         self.assertIn("before any audio offer", s.error)
         s = FakeSession()
         for address, slot, side in ((LEFT, 0x10, 1), (RIGHT, 0x20, 2)):
             s.queue.clear()
             s.handle(offer(address, slot, side))
-            s.handle(adapter.AUDIO_TAIL)
+            s.handle(pslink.AUDIO_TAIL)
             self.assertIsNone(s.error)
-            self.assertEqual(s.queued(), s.messages.connected(slot) + [adapter.AUDIO_CONFIG[slot]])
+            self.assertEqual(s.queued(), s.messages.connected(slot) + [pslink.AUDIO_CONFIG[slot]])
         good = offer(LEFT, 0x10, 1)
-        for bad, tail in ((good[:50], adapter.AUDIO_TAIL), (good[:-1] + b"\0", adapter.AUDIO_TAIL),
-                          (offer(LEFT, 0x30, 1), adapter.AUDIO_TAIL), (good, b"\x18\x01\1\2\3\4")):
+        for bad, tail in ((good[:50], pslink.AUDIO_TAIL), (good[:-1] + b"\0", pslink.AUDIO_TAIL),
+                          (offer(LEFT, 0x30, 1), pslink.AUDIO_TAIL), (good, b"\x18\x01\1\2\3\4")):
             s = FakeSession()
             s.handle(bad)
             s.handle(tail)
@@ -156,9 +161,9 @@ class AdapterTest(unittest.TestCase):
             s.handle(offer(RIGHT, 0x20, second))
             s.handle(b"\x20\x20\x88\x23\x10\xfe\x03\x48\x55\x00")
             s.handle(b"\x20\x20\x90\x23\x10\xfe\x03\x32\x55\x00")
-            self.assertEqual(s.battery, {adapter.SIDES[first]: (72, 85),
-                                         adapter.SIDES[second]: (50, 85)})
-            self.assertEqual(s.sent, [adapter.ACK_PROPERTY] * 2)
+            self.assertEqual(s.battery, {pslink.SIDES[first]: (72, 85),
+                                         pslink.SIDES[second]: (50, 85)})
+            self.assertEqual(s.sent, [pslink.ACK_PROPERTY] * 2)
 
     def test_property_values_hidden_when_long(self):
         s, lines = FakeSession(), []
@@ -173,14 +178,138 @@ class AdapterTest(unittest.TestCase):
         s = FakeSession()
         s.handle(b"\x10\x08\x10\x02")
         s.handle(b"\x10\x08\x10\x02")
-        self.assertEqual({m[8] for m in s.queued()}, {adapter.NAME, adapter.BATTERY})
+        self.assertEqual({m[8] for m in s.queued()}, {pslink.NAME, pslink.BATTERY})
         for m in s.queued():
-            self.assertEqual(m, adapter.read_property(m[8]))
+            self.assertEqual(m, pslink.read_property(m[8]))
 
-    def test_termios_error_is_reported(self):
+    def test_termios_error_becomes_oserror(self):
+        with mock.patch.object(pslink.os, "open", return_value=99), \
+             mock.patch.object(pslink.os, "close") as close, \
+             mock.patch.object(pslink.fcntl, "ioctl"), \
+             mock.patch.object(pslink.tty, "setraw", side_effect=termios.error(5, "I/O error")), \
+             self.assertRaises(OSError):
+            pslink.open_port("x")
+        close.assert_called_once_with(99)
+
+    def test_host_id_is_stable_and_nonzero(self):
+        self.assertEqual(pslink.host_id(SERIAL), pslink.host_id(SERIAL))
+        self.assertEqual(len(pslink.host_id(SERIAL)), 4)
+        self.assertNotIn(0, pslink.host_id(SERIAL))
+
+
+class FakeAdapter(threading.Thread):
+    """Plays the adapter on a pseudo-terminal: announces the given earbuds, answers reads."""
+
+    def __init__(self, earbuds):
+        super().__init__(daemon=True)
+        self.fd, self.slave = pty.openpty()
+        self.path, self.earbuds = os.ttyname(self.slave), earbuds
+        self.got, self.linked = [], 0
+
+    def tell(self, message):
+        os.write(self.fd, pslink.cobs_frame(message))
+
+    def announce(self):
+        if self.linked < len(self.earbuds):
+            self.tell(b"\x10\x01" + self.earbuds[self.linked][0])
+
+    def run(self):
+        rx = b""
+        while True:
+            try:
+                rx += os.read(self.fd, 4096)
+            except OSError:
+                return
+            while b"\0" in rx:
+                frame, _, rx = rx.partition(b"\0")
+                self.answer(pslink.cobs_decode(frame))
+
+    def answer(self, m):
+        self.got.append(m)
+        if m == b"\0\1":
+            self.tell(b"\0\1\0")
+        elif m[4:7] == b"\x52\x0a\xf0":
+            self.tell(RECORD)
+        elif m == b"\0\x20":
+            self.announce()
+        elif m[:2] == b"\0\6":
+            address, side, _ = self.earbuds[self.linked]
+            self.tell(offer(address, 0x10 << self.linked, side))
+            self.tell(pslink.AUDIO_TAIL)
+        elif m[:2] == b"\0\x10":
+            self.linked += 1
+            self.tell(b"\x10\x08\x10\x02")
+            self.announce()
+        elif m[:2] == b"\x20\x70" and m[8] == pslink.BATTERY:
+            for source, (_, _, level) in zip((0x88, 0x90), self.earbuds[:self.linked]):
+                self.tell(bytes((0x20, 0x20, source, 0x23, 0x10, 0xFE, 3, level, 96, 0)))
+
+
+class LinkBatteryTest(unittest.TestCase):
+    def run_main(self, case_report=None, **patches):
+        devices = [("hid", battery.ADAPTER)] + ([("case", battery.CASE)] if case_report else [])
+
+        def read(dev):
+            if dev == "case":
+                return case_report
+            raise OSError(errno.EPIPE, "Broken pipe")
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for target, name, value in (
+                    (battery, "find_devices", lambda: devices), (battery, "read_report", read),
+                    (battery, "declares_report", lambda dev: False),
+                    (sys, "argv", ["pulse-battery"]),
+                    *((battery.pslink, name, value) for name, value in patches.items())):
+                stack.enter_context(mock.patch.object(target, name, value))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            with self.assertRaises(SystemExit) as stop:
+                battery.main()
+        return stop.exception.code, out.getvalue()
+
+    def with_adapter(self, earbuds):
+        fake = FakeAdapter(earbuds)
+        fake.start()
+        code, out = self.run_main(find_adapter=lambda: (fake.path, SERIAL))
+        return code, out, fake
+
+    def test_both_earbuds(self):
+        code, out, fake = self.with_adapter([(RIGHT, 2, 76), (LEFT, 1, 61)])
+        self.assertEqual(code, 0)
+        self.assertIn("Left:  61%\n  Right: 76%\n  Case:  ~96%", out)
+        self.assertNotIn("stopped early", out)
+        self.assertEqual([m for m in fake.got if m[:2] == b"\0\x10"],
+                         [pslink.AUDIO_CONFIG[0x10], pslink.AUDIO_CONFIG[0x20]])
+
+    def test_one_earbud(self):
+        code, out, _ = self.with_adapter([(LEFT, 1, 61)])
+        self.assertEqual(code, 0)
+        self.assertIn("Left:  61%\n  Right: not connected\n", out)
+
+    def test_no_earbuds(self):
+        code, out, _ = self.with_adapter([])
+        self.assertEqual(code, 1)
+        self.assertIn("no earbuds connected", out)
+
+    def test_not_opened_when_both_are_docked(self):
+        code, out = self.run_main(report(b"\x11\x01", 0xFF, 0x3F),
+                                  find_adapter=mock.Mock(side_effect=AssertionError))
+        self.assertEqual(code, 0)
+        self.assertIn("both earbuds are in the case", out)
+
+    def test_open_failures(self):
+        for error, text in ((PermissionError(errno.EACCES, "x", "/dev/x"), "run ./setup.sh"),
+                            (OSError(errno.EBUSY, "x"), "in use by another program")):
+            code, out = self.run_main(find_adapter=lambda: ("/dev/x", SERIAL),
+                                      open_port=mock.Mock(side_effect=error))
+            self.assertEqual(code, 1)
+            self.assertIn(text, out)
+
+
+class AdapterTestScript(unittest.TestCase):
+    def test_open_error_is_reported(self):
         out = io.StringIO()
         with mock.patch.object(adapter, "find_adapter", return_value=("/dev/null", SERIAL)), \
-             mock.patch.object(adapter, "open_port", side_effect=termios.error(5, "I/O error")), \
+             mock.patch.object(adapter, "open_port", side_effect=OSError(5, "I/O error")), \
              mock.patch("builtins.input", return_value="yes"), \
              mock.patch.object(sys, "argv", ["adapter-test"]), \
              contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:

@@ -6,8 +6,8 @@ Battery levels for Sony PULSE Explore earbuds. Python standard library only.
 |---|---|
 | Earbuds docked, case plugged in by USB | Works (case firmware 2.04) |
 | Earbuds in use, adapter firmware 1.43 | Should work; reported by FerrisPulse, not tested here |
-| Earbuds in use, adapter firmware 2.06 | Experiment only, disturbs sound; see "Adapter test" |
-| The case's own battery | Unconfirmed; see "Case battery" |
+| Earbuds in use, adapter firmware 2.06 | Works, with a brief sound dropout; see "Firmware 2.06" |
+| The case's own battery | Works through a 2.06 adapter; unconfirmed over USB, see "Case battery" |
 
 ## Everyday use
 
@@ -15,36 +15,33 @@ Battery levels for Sony PULSE Explore earbuds. Python standard library only.
     ./pulse-battery      # show levels
     ./pulse-battery --raw   # also dump the report, device ID bytes hidden
 
-`pulse-battery` only reads. Levels come in 16 steps, so they are good to about 7%.
-They can be stale or too high just after docking or while charging.
+Through the case or older adapter firmware it only reads, and levels come in 16 steps, so
+they are good to about 7%. They can be stale or too high just after docking or while charging.
 
-## Adapter test
+## Firmware 2.06
 
-Adapter firmware 2.06 dropped the report `pulse-battery` uses. Battery data moved to a
-serial channel, which only answers a program acting as Sony's Windows driver.
-`adapter-test` does that once and prints the battery reply. It is an experiment.
+This firmware only gives battery levels to a program acting as Sony's Windows driver.
+`pulse-battery` connects that way, reads the levels in exact percentages and exits, in about
+3 seconds. **This is not read-only, and it affects sound:**
 
-**It is not read-only.** Before running it, know that:
-
-- One earbud, or both, may go silent until you unplug and replug the adapter. An earlier
-  version did this. The current one copies Sony's connection messages for both earbuds, but
-  has not been tried on hardware yet. Don't run it during a call.
+- Each earbud drops out for under a second while it connects. Don't run it during a call,
+  or on a timer.
+- The next time you dock the earbuds and take them out, the adapter may restart itself. Sound
+  moves to another output for about 2 seconds, then comes back.
+- If sound does not come back, unplug the adapter and plug it back in.
 - It sends connection setup, acknowledgements and reads. Setup writes connection state
   to the adapter. It never sends firmware, volume, EQ or other setting commands.
-- Setup includes a host record with a random ID. No lasting effect is known, but
-  whether the adapter stores it has not been checked.
+- Setup includes a 4-byte ID made from a hash of this PC's machine ID and the adapter's
+  serial number. Whether the adapter stores it has not been checked.
 
-Steps:
+The case level is what the earbuds last reported, so it can be out of date. The two earbuds
+can disagree about it by several percent; the latest one is shown.
 
-1. Take both earbuds out of the case, play music and check that you hear it in both.
-2. Check access without sending anything: `sudo ./adapter-test --check`
-3. Run it: `sudo ./adapter-test`, then type `yes`. It takes up to about a minute.
-4. Unplug the adapter and plug it back in. Check that sound works again.
+If both earbuds are docked and the case is plugged in by USB, the adapter is left alone.
 
-It stays connected for 20 seconds once both earbuds are linked. Note whether both keep
-playing, then and after it ends. It finishes with the left, right and case levels.
-The output leaves out serial numbers and device addresses. It does show the earbuds'
-name, so check that line before sharing if you have given them a personal name.
+`adapter-test` makes the same connection but stays on for 20 seconds and prints every step,
+for finding problems. `./adapter-test --check` only checks access. Its output leaves out
+serial numbers and device addresses, but shows the earbuds' name.
 
 ## Case battery
 
@@ -56,9 +53,11 @@ few days, plug it in and run `./pulse-battery --raw` straight away. In the row s
 ## Files
 
 - `pulse-battery`: the battery script
+- `pslink.py`: the connection to a 2.06 adapter
 - `setup.sh`, `70-pulse-explore.rules`: give the logged-in user read and
-  write access to the devices (`pulse-battery` itself only reads)
-- `adapter-test`: the one-off experiment above
+  write access to the devices
+- `adapter-test`: the diagnostic above
+- `tools/`: record and decode USB captures of Sony's Windows driver
 - `CLAUDE.md`: findings so far, open questions and next steps
 - `tests.py`: offline tests, no hardware needed: `python3 tests.py`
 
@@ -67,5 +66,5 @@ To undo the setup: `sudo rm /etc/udev/rules.d/70-pulse-explore.rules`, then repl
 ## Credits
 
 - [FerrisPulse](https://github.com/Ferris-echo/FerrisPulse): the `0xB0` report layout
-- [Earshot](https://github.com/farazfarid/Earshot): the serial protocol. `adapter-test`
+- [Earshot](https://github.com/farazfarid/Earshot): the serial protocol. `pslink.py`
   ports its message code, MIT License; see `THIRD_PARTY_NOTICES.md`

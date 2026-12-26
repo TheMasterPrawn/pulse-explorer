@@ -1,10 +1,10 @@
-"""Feed a recording's adapter messages to adapter-test's Session; compare what it sends
+"""Feed a recording's adapter messages to pslink's Session; compare what it sends
 with what Sony's driver sent. usage: python -I replay.py capture.pcap   (nothing is sent)"""
 import collections, os, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import decode
-at = decode.load_adapter_test()
+at = decode.load_pslink()
 rx, msgs = collections.defaultdict(bytearray), []
 for t, dev, ep, x, comp, data in decode.packets(sys.argv[1]):
     if x == 3 and ep in (0x0B, 0x8B) and data and comp == bool(ep & 0x80):

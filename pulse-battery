@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Show PlayStation PULSE Explore earbud battery levels on Linux.
 
-Only reads HID feature report 0xB0; never writes to the device.
+Case on USB, or adapter firmware with HID feature report 0xB0: only reads that report.
+Adapter firmware 2.06: connects as Sony's driver does (see pslink.py), reads the levels
+and exits. Sound drops for a moment in each earbud.
 Report layout as documented by the FerrisPulse project (docs/PULSE_EXPLORE.md):
   [29:31] model: 11 00 = via PS Link adapter, 11 01 = via charging case on USB
   [39]    bit 0 = earbuds linked to the adapter
@@ -15,6 +17,9 @@ import fcntl
 import glob
 import os
 import sys
+
+sys.dont_write_bytecode = True
+import pslink
 
 ADAPTER, CASE = 0x0ECC, 0x0ED0
 REPORT_ID, LENGTH = 0xB0, 64
@@ -71,16 +76,70 @@ def describe(report, product):
     return True, lines
 
 
+def link_finished(session, now):
+    """Stop soon after both earbuds answered, or when no more are likely to."""
+    if session.links == 0:
+        return now - session.start > 10
+    since = now - session.linked_at
+    if session.links >= 2 and len(session.battery) >= 2:
+        return since > 0.5
+    return since > 5 and now >= session.accepting_until
+
+
+def read_link():
+    """Return (levels by side, case level, problem or None) through a 2.06 adapter."""
+    path, serial = pslink.find_adapter()
+    fd = pslink.open_port(path)
+    session = pslink.Session(fd, pslink.Messages(serial, pslink.host_id(serial)))
+    session.log = lambda text: None
+    problem = None
+    try:
+        session.run(link_finished)
+    except OSError as e:
+        problem = str(e)
+    finally:
+        os.close(fd)
+    return ({side: level for side, (level, _) in session.battery.items()}, session.case,
+            problem or session.error)
+
+
+def show_link():
+    """Print levels through a 2.06 adapter. Return True if there were any."""
+    print("  connecting, sound may drop for a moment...", flush=True)
+    try:
+        levels, case, problem = read_link()
+    except pslink.LinkError as e:
+        print(f"  {e}")
+        return False
+    except PermissionError as e:
+        print(f"  no permission to open {e.filename}; run ./setup.sh")
+        return False
+    except OSError as e:
+        print("  the adapter is in use by another program" if e.errno == errno.EBUSY
+              else f"  could not open the adapter: {e}")
+        return False
+    if levels:
+        for side in ["Left", "Right"] + sorted(set(levels) - {"Left", "Right"}):
+            print(f"  {side + ':':<7}" + (f"{levels[side]}%" if side in levels else "not connected"))
+        print(f"  {'Case:':<7}~{case}% (as last reported by the earbuds)")
+    elif not problem:
+        print("  no earbuds connected")
+    if problem:
+        print(f"  stopped early: {problem}\n"
+              "  if sound does not come back, unplug the adapter and plug it back in")
+    return bool(levels)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Show PULSE Explore battery levels.")
     parser.add_argument("--raw", action="store_true",
                         help="also dump the report (device ID bytes hidden)")
     args = parser.parse_args()
 
-    devices = list(find_devices())
+    devices = sorted(find_devices(), key=lambda d: d[1] != CASE)   # case first
     if not devices:
         sys.exit("No PlayStation Link adapter or USB-connected case found.")
-    ok = False
+    ok = both_docked = False
     for dev, product in devices:
         print("Charging case (USB)" if product == CASE else "PS Link adapter")
         try:
@@ -90,7 +149,12 @@ def main():
             continue
         except OSError as e:
             if e.errno == errno.EPIPE and not declares_report(dev):
-                print("  this device's firmware has no 0xB0 battery report; not supported yet")
+                if product == CASE:
+                    print("  this case's firmware has no 0xB0 battery report; not supported")
+                elif both_docked:
+                    print("  not checked: both earbuds are in the case")
+                else:
+                    ok = show_link() or ok
             elif e.errno == errno.EPIPE:
                 print("  no battery data; are the earbuds on and connected?")
             else:
@@ -104,8 +168,13 @@ def main():
         for line in lines:
             print("  " + line)
         ok = ok or decoded
+        if product == CASE and decoded:
+            both_docked = report[56] & 0x30 == 0x30
     sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nStopped. If sound does not come back, unplug the adapter and plug it back in.")

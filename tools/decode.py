@@ -2,21 +2,21 @@
 
 usage: python -I decode.py capture.pcap [--all]
 Prints a per-device summary (to spot unwanted devices), then the decoded control
-channel, compared with what adapter-test would send. --all keeps repeated messages.
+channel, compared with what pslink would send. --all keeps repeated messages.
 """
 import collections, importlib.machinery, importlib.util, os, struct, sys, types
 
-REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "adapter-test")
+REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pslink.py")
 XFER = {0: "iso", 1: "interrupt", 2: "control", 3: "bulk"}
 
 
-def load_adapter_test():
+def load_pslink():
     for name in ("fcntl", "termios", "tty"):      # Linux-only, unused here
         if importlib.util.find_spec(name) is None or sys.platform == "win32":
             sys.modules.setdefault(name, types.ModuleType(name))
-    loader = importlib.machinery.SourceFileLoader("adapter_test", REPO)
+    loader = importlib.machinery.SourceFileLoader("pslink", REPO)
     sys.dont_write_bytecode = True
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("adapter_test", loader))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("pslink", loader))
     loader.exec_module(module)
     return module
 
@@ -42,7 +42,7 @@ def packets(path):
 
 def main():
     path, keep = sys.argv[1], "--all" in sys.argv
-    at = load_adapter_test()
+    at = load_pslink()
     count, rx, messages = collections.Counter(), collections.defaultdict(bytearray), []
     for t, dev, ep, xfer, completed, data in packets(path):
         count[dev, XFER.get(xfer, xfer), ep] += 1
@@ -114,14 +114,14 @@ def main():
         note = ""
         if out:
             sent.add(m)
-            if m in known: note = "same as adapter-test " + known[m]
+            if m in known: note = "same as pslink " + known[m]
             elif m[:2] == b"\x00\x10": note = "AUDIO CONFIG"
             elif m[:2] not in (b"\x30\x01", b"\x10\x01", b"\x10\x00", b"\x10\x08", b"\x10\x06"):
-                note = "not sent by adapter-test"
+                note = "not sent by pslink"
         elif m[:3] == b"\x18\x82\x03": offer, note = m, f"AUDIO OFFER, {len(m)} bytes"
         elif m[:2] == b"\x18\x01":
             want = at.audio_config(offer or b"", m)
-            note = "AUDIO TAIL; adapter-test would answer: " + (show(want) if want else "nothing (unfamiliar)")
+            note = "AUDIO TAIL; pslink would answer: " + (show(want) if want else "nothing (unfamiliar)")
         elif len(m) >= 7 and m[:2] == b"\x20\x20" and m[3] == 0x23:
             value = m[7:7 + m[6]]
             note = f"property {m[4]:02x}/{m[5]:02x} = {show(value)}"
@@ -131,7 +131,7 @@ def main():
         if keep or last[out, m] == 1:
             print(f"{t:9.3f} {'>' if out else '<'} {show(m)}" + (f"   # {note}" if note else ""))
     print("\n== battery replies"); [print(f"  {t:8.3f}  {v}") for t, v in battery] or print("  none")
-    print("\n== adapter-test messages Sony's driver never sent")
+    print("\n== pslink messages Sony's driver never sent")
     missing = [label for m, label in known.items() if m not in sent]
     print("  " + (", ".join(missing) if missing else "none"))
 

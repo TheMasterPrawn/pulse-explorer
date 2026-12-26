@@ -1,3 +1,5 @@
 # PlayStation Link adapter and PULSE Explore charging case: access for the logged-in user
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ecc", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ed0", TAG+="uaccess"
+# Serial channel of the adapter, used with firmware 2.06
+KERNEL=="ttyACM*", SUBSYSTEM=="tty", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ecc", TAG+="uaccess"
