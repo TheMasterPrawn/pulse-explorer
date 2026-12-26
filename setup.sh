@@ -6,8 +6,15 @@ cd "$(dirname "$(readlink -f "$0")")"
 
 sudo install -m 644 70-pulse-explore.rules /etc/udev/rules.d/70-pulse-explore.rules
 sudo udevadm control --reload
-sudo udevadm trigger --action=add --subsystem-match=hidraw
-sudo udevadm trigger --action=add --subsystem-match=tty --sysname-match='ttyACM*'
+# Apply the rule to the PULSE devices plugged in now, and only those: triggering every
+# device makes some unrelated ones reset. Others get the rule when they are plugged in.
+for dev in /sys/class/hidraw/hidraw* /sys/class/tty/ttyACM*; do
+    [ -e "$dev" ] || continue
+    info=$(udevadm info --attribute-walk --path="$dev")
+    if [[ $info == *'ATTRS{idVendor}=="054c"'* && $info =~ ATTRS\{idProduct\}==\"(0ecc|0ed0)\" ]]; then
+        sudo udevadm trigger --action=add "$dev"
+    fi
+done
 sudo udevadm settle
 
 echo "Setup done. Reading battery levels:"
