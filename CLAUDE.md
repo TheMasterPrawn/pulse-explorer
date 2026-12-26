@@ -14,11 +14,10 @@ only works there through the case on USB (054c:0ed0).
 
 ## Established
 
-- `adapter-test` completes the serial handshake with the Explore in about 2 seconds and
-  gets battery replies (property 0x10).
-- Taking over the adapter disturbs sound: one earbud goes silent. It was the right one in
-  one run and the left in another. The user's account suggests it stays silent until the
-  adapter is replugged (not timed precisely). The adapter does not drop off USB meanwhile.
+- The first version of `adapter-test` completed the serial handshake in about 2 seconds and
+  got battery replies (property 0x10), but one earbud went silent: the right one in one run,
+  the left in another. The user's account suggests it stays silent until the adapter is
+  replugged (not timed precisely). The adapter does not drop off USB meanwhile.
 - Sony's Windows app shows left, right and case with only the adapter connected and both
   earbuds out of the case. So the case level reaches Windows via the adapter, though it
   may be a remembered value.
@@ -32,48 +31,64 @@ only works there through the case on USB (054c:0ed0).
 | Windows app, later | 80% | 100% | 100% |
 | adapter-test, after that | 99 | 100 | 0 |
 
-The last two disagree on the left earbud. Unexplained: the app may have been showing an old
-reading, or the earbud may have been charged in between.
+The columns were labelled before the captures below. Byte 1 is the level of whichever
+earbud answered and byte 2 is the case. That explains why the last two rows seemed to
+disagree: 99 was probably the right earbud, not the left.
 
 Other values in that last run: property 0x16 = 0f (mic level, per Earshot), 0x1a = 00,
 0x00 = 32 bytes. A later run reported 0x00 as "not a support list", so it is probably not a
-plain bitmap of supported properties. Not fully ruled out: the check in
-`supported_properties` also requires 0x11 and 0x14, which the Explore has not been seen to
-answer. Its meaning is unknown.
+plain bitmap of supported properties. Its meaning
+is unknown.
+
+## From two Windows captures (2026-12-26)
+
+| Capture | App: case / left / right | Left earbud sent | Right earbud sent | Connected first |
+|---|---|---|---|---|
+| 1 | 100 / 60 / 80% | 59 then 60, case 98 | 77, case 98 | left |
+| 2 | 86 / 66 / 80% | 67, case 87 | 81, case 84 | right |
+
+The user heard music in both earbuds in capture 1; not recorded for capture 2.
+
+- **The earbuds are two separate links**, each with its own address, `10 01` announcement and
+  `18 82 03` offer. Sony's driver accepts both, one at a time.
+- **Battery:** each earbud sends `<own level> <case level> 00`. The two can disagree on the
+  case by a few percent.
+- **Who sent it:** byte 3 of a property message is `88` for the first earbud to connect and
+  `90` for the second. That is order, not side.
+- **Side:** byte 12 of the offer (counting from 0) is `01` for left and `02` for right. Byte 7
+  is the connection slot, `10` first and `20` second.
+- **Audio reply:** a fixed message for the first earbud and a longer one for the second,
+  identical in both captures. The old version copied the offer instead and got it wrong.
+- **`00 05` on accepting** always carried the right earbud's address, also for the left. That
+  is also the address in the adapter's own link record (`0b f0`), which `adapter-test` uses.
+- Reads start `20 70`; once both are linked, both earbuds answer.
+
+`adapter-test` now does all this. Fed the adapter's side of both captures, it sends the same
+connection messages as Sony's driver in the same order. **It has not run on hardware yet.**
+It leaves out what the driver does after linking: writing a host record to the earbuds
+(`01 fe`), updating the link record (`0a f0`, `0b f0`) and the authentication (`10 f0`,
+`11 f0`).
 
 ## Guesses, not confirmed
 
-- Battery bytes 1 and 2 are left and right, in that order.
-- Byte 3 is not a plain case percentage (0 while the app said 100%). Meaning unknown.
-- The silent earbud comes from connection setup or the audio reply (`audio_config`) being
-  modelled on the PULSE Elite, a single headset.
+- The silent earbud came from accepting only the first one. The next run will show it.
+- Sound carries on after `adapter-test` exits. Unknown; the adapter stays in driver mode.
 - Byte 43 of the case's 0xB0 report is the case level. It read 0f in every raw sample on
   2026-12-26, in line with the app's 100%, but could be a constant.
 - Case readings just after docking are unreliable: they rose from 80% to 93% in 90 seconds.
 
-## Next step: a USB capture on Windows
+## Next steps
 
-One USBPcap recording of Sony's driver and app should answer all the open questions.
+1. Run `adapter-test` on Linux with music playing. Note whether both earbuds play during the
+   20 seconds it stays connected, and whether they still do after it exits.
+2. If both keep playing: add 2.06 support to `pulse-battery`.
+3. If not: compare with the messages left out above.
 
-1. Install Wireshark with the USBPcap option, and Sony's PlayStation Link driver and app.
-2. Unplug keyboards and other devices from the root hub being recorded: a capture can
-   include what is typed.
-3. With the adapter unplugged and the earbuds out of the case, start recording that hub.
-4. Plug in the adapter, open Sony's app, and write down all three levels. Uneven left and
-   right levels are best.
-5. Play a few seconds of music in both ears, stop, and save outside this folder.
-
-Then decode it. Control traffic is on bulk endpoints 0x0B (to adapter) and 0x8B (from
-adapter), COBS-encoded and ended by 00. Earshot's `Tools/usbpcap.py` parses such captures and
-its `PROTOCOL.md` describes the messages. Look for:
-
-- **Audio:** differences between what Sony's driver sends and `Messages` / `audio_config`,
-  especially the answer to the `18 82 03` offer and the `18 01` message.
-- **Case level:** which property the app reads, or the adapter sends, for the case.
-- **Left/right:** property 0x10 replies against the levels noted in step 4.
-
-Fix the silent earbud before adding 2.06 support to `pulse-battery` or building anything
-that keeps the connection open.
+To record another capture on Windows, run `tools/record.cmd` as administrator with the adapter
+unplugged, then plug it in. It uses USBPcap1, the adapter's root hub on this PC, and records
+only devices plugged in after it starts. `tools/decode.py` prints a capture with identifiers
+masked; `tools/replay.py` compares `adapter-test` with Sony's driver. The two captures are on
+the Windows PC in `C:\dev\pulse-capture`, not in this repo.
 
 ## Rules for adapter-test
 

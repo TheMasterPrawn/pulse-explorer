@@ -5,6 +5,8 @@ NOT read-only: it takes the role of Sony's Windows driver on the adapter's seria
 channel. Sound may stop until the adapter is unplugged and replugged.
 It sends only connection setup (which writes adapter connection state),
 acknowledgements and property reads; never firmware, volume, EQ or other setting commands.
+The messages follow USB recordings of Sony's driver with a PULSE Explore, whose two
+earbuds connect separately.
 
 Messages ported from Earshot (https://github.com/farazfarid/Earshot),
 MIT License, Copyright (c) 2026 Fabian Faraz Farid. See THIRD_PARTY_NOTICES.md.
@@ -21,10 +23,18 @@ import time
 import tty
 
 WAIT_FOR_LINK = 45   # seconds
-READ_FOR = 12        # seconds of battery reads once linked
+READ_FOR = 20        # seconds to stay connected once both earbuds are linked
+ACCEPT_TIMEOUT = 2.1 # seconds before another announcement may be accepted
 NAME, BATTERY = 0x03, 0x10
-# Meaning unclear; Sony's driver reads these on connect. One may hold the case level.
-CANDIDATES = (0x00, 0x16, 0x1A)
+SIDES = {1: "Left", 2: "Right"}
+# Audio setup as recorded. Only sent if the earbud's offer is exactly the recorded one.
+AUDIO_OFFER = bytes.fromhex("f200442802010a0004508202040800804382")
+AUDIO_TAIL = bytes.fromhex("180111340800")
+AUDIO_CODEC = bytes.fromhex("04042802010a0040508202040800804382113408")
+AUDIO_CONFIG = {   # by connection slot: first and second earbud to connect
+    0x10: b"\x00\x10\xe2" + AUDIO_CODEC + b"\x00",
+    0x20: b"\x00\x10\xe3" + AUDIO_CODEC + bytes.fromhex("010042804010e0844d0200"),
+}
 ACK_PROPERTY = b"\x30\x01"
 
 
@@ -65,45 +75,41 @@ class Messages:
 
     def startup(self):
         h = bytes.fromhex
-        return [h("0001"), h("001810101010"), h("20000000520cf003001a03"),
-                h("20000000520af003020000"), h("001f80"),
+        return [h("0001"), h("001810101010"), h("20000000520cf003001703"),
+                h("20000000520af003020000"),
                 h("001a") + self.serial[8:12],
                 h("0002001f") + self.record(0),
                 h("0005002300000000") + self.record(0),
                 h("00030100"), h("0020")]
 
-    def accept(self, address):
+    def accept(self, address, stored):
+        """stored: the address in the adapter's link record, sent for either earbud."""
         h = bytes.fromhex
-        return [h("20000000520cf003001a02"),
-                h("0002001f") + self.record(1),
-                h("00050023") + address[::-1] + self.record(1),
-                h("0006") + address + b"\0"]
+        return [h("00050023") + stored + self.record(0), h("0006") + address + b"\0"]
 
-    def connected(self):
-        h = bytes.fromhex
-        return [h("100300"), h("20000000520cf003001a01"), h("0002001f") + self.record(0)]
+    def connected(self, slot):
+        first_only = [bytes.fromhex("20000000520cf003001701")] if slot == 0x10 else []
+        return [bytes.fromhex("100300")] + first_only
 
 
 def audio_config(offer, tail):
-    """Answer to the headset's audio offer; None if the offer looks unfamiliar."""
-    if len(offer) != 62 or offer[44] & 0xF0 != 0xF0 or len(tail) != 6:
+    """Recorded answer to an earbud's audio offer; None if the offer is unfamiliar."""
+    if len(offer) != 62 or offer[44:] != AUDIO_OFFER or tail != AUDIO_TAIL:
         return None
-    return b"\x00\x10" + bytes((offer[44] & 0xEF,)) + offer[45:62] + tail[2:6]
+    return AUDIO_CONFIG.get(offer[7])
+
+
+def properties(message):
+    """Yield (property, group, data) for each entry in a property message."""
+    i = 4
+    while i + 3 <= len(message):
+        prop, group, size = message[i:i + 3]
+        yield prop, group, message[i + 3:i + 3 + size]
+        i += 3 + size
 
 
 def read_property(prop):
-    return bytes((0x20, 0x61, 0, 0, 0x52, 0, 0xFE, 3, prop, 0xFE, 0))
-
-
-def supported_properties(data):
-    """Property numbers if data looks like a 256-bit support list, else None (a guess)."""
-    if len(data) != 32:
-        return None
-    for flip in (0, 7):   # lowest or highest bit first
-        props = [i for i in range(256) if data[i // 8] >> (i % 8 ^ flip) & 1]
-        if {NAME, BATTERY, 0x11, 0x14, 0x16, 0x1A} <= set(props) and len(props) < 128:
-            return props
-    return None
+    return bytes((0x20, 0x70, 0, 0, 0x52, 0, 0xFE, 3, prop, 0xFE, 0))
 
 
 def find_adapter():
@@ -143,10 +149,14 @@ class Session:
         self.start = time.monotonic()
         self.queue = []          # (due time, message, tied to the current earbud connection)
         self.rx = bytearray()
-        self.accepted = False
+        self.stored = None       # address in the adapter's link record
+        self.accepting_until = 0.0
         self.offer = None
+        self.sides = {}          # connection slot -> side number
+        self.offered = set()     # addresses that got as far as an audio offer
+        self.links = 0
         self.linked_at = None
-        self.battery = []        # distinct replies
+        self.battery = {}        # side name -> (own level, case level)
         self.error = None
 
     def log(self, text):
@@ -173,59 +183,78 @@ class Session:
         elif m[:3] == b"\x18\x82\x03":
             self.log(f"audio offer, {len(m)} bytes")
             self.offer = m
-            self.schedule(self.messages.connected(), 0.05)
+            self.accepting_until = 0.0
+            if len(m) != 62:
+                self.error = "unfamiliar audio offer"
+                return
+            self.offered.add(m[3:7])
+            self.sides[m[7]] = m[12]
+            self.schedule(self.messages.connected(m[7]), 0)
         elif m[:2] == b"\x18\x01":
             config = audio_config(self.offer or b"", m)
             if self.offer is None:
                 self.error = "audio configuration arrived before any audio offer"
             elif config is None:
-                self.error = "unfamiliar audio offer (Explore differs from Elite here)"
+                self.error = "unfamiliar audio offer"
             else:
-                self.schedule([config], 0, delay=0.16)
+                self.schedule([config], 0, delay=0.05)
         elif len(m) >= 7 and m[:2] == b"\x20\x20" and m[3] == 0x23:
             self.send(ACK_PROPERTY)
-            self.handle_property(m[4], m[5], m[7:7 + m[6]])
+            for prop, group, data in properties(m):
+                self.handle_property(m[2], prop, group, data)
         elif m[:2] != b"\x30\x01":
             self.log(f"other message, starts {m[:2].hex(' ')}, {len(m)} bytes")
 
     def handle_status(self, kind, payload):
-        if kind in (0x00, 0x01, 0x06, 0x08):
+        if kind in (0x00, 0x01, 0x04, 0x06, 0x08):
             self.send(bytes((0x10, kind, 0)))
         if kind == 0x00:
             self.log("no earbuds linked yet")
-        elif kind == 0x01 and not self.accepted and len(payload) >= 4:
-            self.log("earbuds announced, accepting")
-            self.accepted = True
-            self.schedule(self.messages.accept(payload[:4]), 0.05)
-        elif kind == 0x06 and self.linked_at is not None:
-            self.error = "earbuds disconnected"
+        elif kind == 0x01 and len(payload) >= 4:
+            self.announced(payload[:4])
+        elif kind == 0x04:
+            self.log("an earbud was not ready, waiting for it to try again")
+        elif kind == 0x06 and self.links:
+            self.error = "an earbud disconnected"
         elif kind == 0x06:
             # Normal while the adapter changes hosts: wait for a new announcement.
             self.log("earbuds disconnected before linking, still waiting")
-            self.accepted, self.offer = False, None
+            self.accepting_until, self.offer = 0.0, None
+            self.offered.clear()
+            self.sides.clear()
             self.queue = [item for item in self.queue if not item[2]]
-        elif kind == 0x08 and self.linked_at is None:
-            self.log("earbuds linked, reading battery")
+        elif kind == 0x08:
+            self.links += 1
             self.linked_at = time.monotonic()
-            self.schedule([read_property(NAME)], 0)
-            self.schedule([read_property(BATTERY)] * 4, 2.5, delay=0.1)
-            self.schedule([read_property(p) for p in CANDIDATES], 0.3, delay=0.5)
-        elif kind not in (0x00, 0x01, 0x08):
+            self.log(f"earbud {self.links} of 2 linked")
+            self.schedule([read_property(NAME)] if self.links == 1 else [], 0)
+            self.schedule([read_property(BATTERY)], 0, delay=0.1)
+        elif kind != 0x01:
             self.log(f"unknown status {kind:02x}, not answered")
 
-    def handle_property(self, prop, group, data):
-        if (prop, group) == (BATTERY, 0xFE):
-            self.log(f"BATTERY reply: {data.hex(' ')}   (decimal: {', '.join(map(str, data))})")
-            if data not in self.battery:
-                self.battery.append(data)
+    def announced(self, address):
+        """Accept each earbud, one at a time. They repeat this until connected."""
+        now = time.monotonic()
+        if address in self.offered or now < self.accepting_until:
+            return
+        if self.stored is None:
+            self.error = "the adapter did not report its link record"
+            return
+        self.log("earbud announced, accepting")
+        self.accepting_until = now + ACCEPT_TIMEOUT
+        self.schedule(self.messages.accept(address, self.stored), 0.06, delay=0.06)
+
+    def handle_property(self, source, prop, group, data):
+        if (prop, group) == (BATTERY, 0xFE) and len(data) == 3:
+            # Source 88 is the first earbud to connect (slot 10), 90 the second (slot 20).
+            side = SIDES.get(self.sides.get((source & 0x7F) << 1), f"Earbud {source:02x}")
+            self.battery[side] = (data[0], data[1])
+            self.log(f"BATTERY reply: {side} {data[0]}%, case {data[1]}%, last byte {data[2]}")
         elif (prop, group) == (NAME, 0xFE):
             self.log("name: " + data[1:].split(b"\0")[0].decode("utf-8", "replace"))
-        elif (prop, group) == (0x00, 0xFE):
-            props = supported_properties(data)
-            self.log(f"property 00/fe, {len(data)} bytes, " + (
-                "not a support list" if props is None else
-                "possible support list: " + " ".join(f"{p:02x}" for p in props)))
         else:
+            if (prop, group) == (0x0B, 0xF0) and len(data) == 0x25 and any(data[5:9]):
+                self.stored = data[5:9]
             # Longer values can hold device addresses (4 bytes) or serials: length only.
             shown = f": {data.hex(' ')}" if 0 < len(data) <= 3 else ""
             self.log(f"property {prop:02x}/{group:02x}, {len(data)} bytes{shown}")
@@ -234,9 +263,9 @@ class Session:
         self.schedule(self.messages.startup(), 0.06, per_link=False)
         while not self.error:
             now = time.monotonic()
-            if self.linked_at is None and now - self.start > WAIT_FOR_LINK:
-                self.error = "timed out waiting for the earbuds to link"
-            if self.linked_at is not None and now - self.linked_at > READ_FOR:
+            if self.links < 2 and now - self.start > WAIT_FOR_LINK:
+                self.error = f"timed out with {self.links} of 2 earbuds linked"
+            if self.links >= 2 and now - self.linked_at > READ_FOR:
                 break
             while self.queue and self.queue[0][0] <= now:
                 self.send(self.queue.pop(0)[1])
@@ -273,7 +302,7 @@ def main():
         print("Access OK. Nothing was sent.")
         return
     print("This is not read-only. Sound may stop until you unplug and replug the adapter.\n"
-          "Take the earbuds out of the case so they are on and connected.")
+          "Take both earbuds out of the case, and play music to hear whether both keep playing.")
     if input("Type yes to continue: ").strip().lower() != "yes":
         sys.exit("Cancelled. Nothing was sent.")
 
@@ -289,7 +318,10 @@ def main():
         error = str(e)
     print()
     if session and session.battery:
-        print("Got battery data: " + " | ".join(d.hex(" ") for d in session.battery))
+        print("Got battery data:")
+        for side, (level, _) in sorted(session.battery.items()):
+            print(f"  {side}: {level}%")
+        print("  Case: " + " or ".join(f"{c}%" for c in sorted({c for _, c in session.battery.values()})))
     else:
         print("No battery data.")
     if error:

@@ -72,6 +72,15 @@ class FakeSession(adapter.Session):
         return [item[1] for item in self.queue]
 
 
+LEFT, RIGHT = b"\xaa\xbb\xcc\xd1", b"\xaa\xbb\xcc\xd2"   # made up
+RECORD = b"\x20\x20\x00\x23\x0a\xf0\x02\x03\x00\x0b\xf0\x25\x01" + bytes(4) + RIGHT[::-1] + bytes(28)
+
+
+def offer(address, slot, side):
+    return (b"\x18\x82\x03" + address + bytes((slot,)) + bytes(4) + bytes((side,)) + bytes(31)
+            + adapter.AUDIO_OFFER)
+
+
 class AdapterTest(unittest.TestCase):
     def test_cobs(self):
         rng = random.Random(1)
@@ -83,66 +92,88 @@ class AdapterTest(unittest.TestCase):
 
     def test_disconnect_before_link_keeps_startup_and_waits(self):
         s = FakeSession()
+        s.handle(RECORD)
         startup = s.messages.startup()
         s.schedule(startup, 0.06, per_link=False)
-        s.handle(b"\x10\x01\xaa\xbb\xcc\xdd")
-        self.assertEqual(len(s.queue), len(startup) + 4)
+        s.handle(b"\x10\x01" + LEFT)
+        self.assertEqual(len(s.queue), len(startup) + 2)
         s.handle(b"\x10\x06\x08\x10")
         self.assertIsNone(s.error)
         self.assertEqual(s.queued(), startup)
-        self.assertEqual(s.sent, [b"\x10\x01\0", b"\x10\x06\0"])
-        s.handle(b"\x10\x01\xaa\xbb\xcc\xdd")
-        self.assertEqual(len(s.queue), len(startup) + 4)
+        self.assertEqual(s.sent, [adapter.ACK_PROPERTY, b"\x10\x01\0", b"\x10\x06\0"])
+        s.handle(b"\x10\x01" + LEFT)
+        self.assertEqual(len(s.queue), len(startup) + 2)
 
     def test_disconnect_after_link_stops(self):
         s = FakeSession()
         s.handle(b"\x10\x08\x10\x02")
         s.handle(b"\x10\x06\x08\x10")
-        self.assertEqual(s.error, "earbuds disconnected")
+        self.assertEqual(s.error, "an earbud disconnected")
+
+    def test_no_link_record_stops(self):
+        s = FakeSession()
+        s.handle(b"\x10\x01" + LEFT)
+        self.assertIn("link record", s.error)
+        self.assertEqual(s.queue, [])
+
+    def test_both_earbuds_accepted_one_at_a_time(self):
+        s = FakeSession()
+        s.handle(RECORD)
+        s.handle(b"\x10\x01" + RIGHT)
+        s.handle(b"\x10\x01" + LEFT)          # ignored: still accepting the other
+        self.assertEqual(s.queued(), s.messages.accept(RIGHT, RIGHT[::-1]))
+        s.queue.clear()
+        s.handle(offer(RIGHT, 0x10, 2))
+        s.handle(b"\x10\x01" + RIGHT)         # ignored: already connecting
+        s.queue.clear()
+        s.handle(b"\x10\x01" + LEFT)
+        self.assertEqual(s.queued(), s.messages.accept(LEFT, RIGHT[::-1]))
 
     def test_audio_offer(self):
-        tail = b"\x18\x01\1\2\3\4"
         s = FakeSession()
-        s.handle(tail)
+        s.handle(adapter.AUDIO_TAIL)
         self.assertIn("before any audio offer", s.error)
-        offer = bytearray(range(62))
-        offer[:3], offer[44] = b"\x18\x82\x03", 0xF1
         s = FakeSession()
-        s.handle(bytes(offer))
-        s.handle(tail)
-        self.assertIsNone(s.error)
-        self.assertEqual(s.queued()[-1], b"\0\x10\xe1" + bytes(range(45, 62)) + b"\1\2\3\4")
-        s = FakeSession()
-        s.handle(bytes(offer[:50]))
-        s.handle(tail)
-        self.assertIn("unfamiliar", s.error)
+        for address, slot, side in ((LEFT, 0x10, 1), (RIGHT, 0x20, 2)):
+            s.queue.clear()
+            s.handle(offer(address, slot, side))
+            s.handle(adapter.AUDIO_TAIL)
+            self.assertIsNone(s.error)
+            self.assertEqual(s.queued(), s.messages.connected(slot) + [adapter.AUDIO_CONFIG[slot]])
+        good = offer(LEFT, 0x10, 1)
+        for bad, tail in ((good[:50], adapter.AUDIO_TAIL), (good[:-1] + b"\0", adapter.AUDIO_TAIL),
+                          (offer(LEFT, 0x30, 1), adapter.AUDIO_TAIL), (good, b"\x18\x01\1\2\3\4")):
+            s = FakeSession()
+            s.handle(bad)
+            s.handle(tail)
+            self.assertIn("unfamiliar", s.error)
+            self.assertFalse([m for m in s.queued() if m[:2] == b"\0\x10"])
 
-    def test_battery_reply(self):
-        s = FakeSession()
-        s.handle(b"\x20\x20\x88\x23\x10\xfe\x03\x48\x00\x00")
-        self.assertEqual((s.battery, s.sent), ([b"\x48\0\0"], [adapter.ACK_PROPERTY]))
+    def test_battery_side_follows_offer_not_order(self):
+        for first, second in ((1, 2), (2, 1)):
+            s = FakeSession()
+            s.handle(offer(LEFT, 0x10, first))
+            s.handle(offer(RIGHT, 0x20, second))
+            s.handle(b"\x20\x20\x88\x23\x10\xfe\x03\x48\x55\x00")
+            s.handle(b"\x20\x20\x90\x23\x10\xfe\x03\x32\x55\x00")
+            self.assertEqual(s.battery, {adapter.SIDES[first]: (72, 85),
+                                         adapter.SIDES[second]: (50, 85)})
+            self.assertEqual(s.sent, [adapter.ACK_PROPERTY] * 2)
 
     def test_property_values_hidden_when_long(self):
         s, lines = FakeSession(), []
         s.log = lines.append
         s.handle(b"\x20\x20\x88\x23\x1a\xfe\x01\x64")
         s.handle(b"\x20\x20\x88\x23\x01\xfe\x04\xaa\xbb\xcc\xdd")
-        self.assertEqual(lines, ["property 1a/fe, 1 bytes: 64", "property 01/fe, 4 bytes"])
-
-    def test_supported_properties(self):
-        props = [0x03, 0x10, 0x11, 0x14, 0x16, 0x1A, 0x21]
-        for flip in (0, 7):
-            data = bytearray(32)
-            for p in props:
-                data[p // 8] |= 1 << (p % 8 ^ flip)
-            self.assertEqual(adapter.supported_properties(bytes(data)), props)
-        for data in (bytes(32), b"\xff" * 32, bytes(31)):
-            self.assertIsNone(adapter.supported_properties(data))
+        s.handle(RECORD)
+        self.assertEqual(lines, ["property 1a/fe, 1 bytes: 64", "property 01/fe, 4 bytes",
+                                 "property 0a/f0, 2 bytes: 03 00", "property 0b/f0, 37 bytes"])
 
     def test_link_only_sends_reads(self):
         s = FakeSession()
         s.handle(b"\x10\x08\x10\x02")
-        self.assertEqual({m[8] for m in s.queued()}, {0x00, 0x03, 0x10, 0x16, 0x1A})
+        s.handle(b"\x10\x08\x10\x02")
+        self.assertEqual({m[8] for m in s.queued()}, {adapter.NAME, adapter.BATTERY})
         for m in s.queued():
             self.assertEqual(m, adapter.read_property(m[8]))
 

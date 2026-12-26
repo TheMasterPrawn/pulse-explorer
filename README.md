@@ -26,10 +26,9 @@ serial channel, which only answers a program acting as Sony's Windows driver.
 
 **It is not read-only.** Before running it, know that:
 
-- One earbud, or both, may go silent until you unplug and replug the adapter. This has
-  happened in testing. Don't run it during a call.
-- It has returned battery data from a PULSE Explore on this adapter, but the protocol comes
-  from a PULSE Elite, a single headset, and may not fully suit two earbuds.
+- One earbud, or both, may go silent until you unplug and replug the adapter. An earlier
+  version did this. The current one copies Sony's connection messages for both earbuds, but
+  has not been tried on hardware yet. Don't run it during a call.
 - It sends connection setup, acknowledgements and reads. Setup writes connection state
   to the adapter. It never sends firmware, volume, EQ or other setting commands.
 - Setup includes a host record with a random ID. No lasting effect is known, but
@@ -37,14 +36,13 @@ serial channel, which only answers a program acting as Sony's Windows driver.
 
 Steps:
 
-1. Take the earbuds out of the case and check that sound works.
+1. Take both earbuds out of the case, play music and check that you hear it in both.
 2. Check access without sending anything: `sudo ./adapter-test --check`
 3. Run it: `sudo ./adapter-test`, then type `yes`. It takes up to about a minute.
 4. Unplug the adapter and plug it back in. Check that sound works again.
 
-The useful part is the `BATTERY reply` line. On the Explore the first two bytes look like
-one percentage per earbud, probably left then right. The third has always been 0 so far and
-its meaning is unknown.
+It stays connected for 20 seconds once both earbuds are linked. Note whether both keep
+playing, then and after it ends. It finishes with the left, right and case levels.
 The output leaves out serial numbers and device addresses. It does show the earbuds'
 name, so check that line before sharing if you have given them a personal name.
 
