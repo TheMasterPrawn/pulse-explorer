@@ -13,7 +13,9 @@ Battery levels for Sony PULSE Explore earbuds. Python standard library only.
 
     ./setup.sh           # once: installs the udev rule, asks for sudo
     ./pulse-battery      # show levels
+    ./pulse-tray &       # panel icon, see "Panel icon"
     ./pulse-battery --raw   # also dump the report, device ID bytes hidden
+    ./pulse-battery --json  # for other programs; --case-only never touches the adapter
 
 Through the case or older adapter firmware it only reads, and levels come in 16 steps, so
 they are good to about 7%. They can be stale or too high just after docking or while charging.
@@ -43,6 +45,17 @@ If both earbuds are docked and the case is plugged in by USB, the adapter is lef
 for finding problems. `./adapter-test --check` only checks access. Its output leaves out
 serial numbers and device addresses, but shows the earbuds' name.
 
+## Panel icon
+
+`pulse-tray` puts a headphones icon in the panel with the lower earbud's level. Click it for
+all levels, "Check now" and "Start at login". Tested on Cinnamon; it needs GTK 3 and XApp,
+which Linux Mint includes.
+
+It only connects to the adapter when you click "Check now", because that interrupts sound. A
+case plugged in by USB is read every minute, which does not. A level more than an hour old
+is removed from the panel but stays in the menu. A check that finds an earbud at 20% or
+less shows a notification.
+
 ## Case battery
 
 Byte 43 of the case's `0xB0` report may be the case's own level (0-15). It went from 15 to
@@ -53,6 +66,7 @@ few days, plug it in and run `./pulse-battery --raw` straight away. In the row s
 ## Files
 
 - `pulse-battery`: the battery script
+- `pulse-tray`: the panel icon; it runs `pulse-battery --json`
 - `pslink.py`: the connection to a 2.06 adapter
 - `setup.sh`, `70-pulse-explore.rules`: give the logged-in user read and
   write access to the devices

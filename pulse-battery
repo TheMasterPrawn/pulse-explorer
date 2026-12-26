@@ -12,9 +12,12 @@ Report layout as documented by the FerrisPulse project (docs/PULSE_EXPLORE.md):
 The charging case's own battery level has no known field.
 """
 import argparse
+import contextlib
 import errno
 import fcntl
 import glob
+import io
+import json
 import os
 import sys
 
@@ -76,6 +79,13 @@ def describe(report, product):
     return True, lines
 
 
+def case_levels(report):
+    """Levels of the earbuds in a USB-connected case, by side, from a decoded report."""
+    return {side: round(level * 100 / 15)
+            for side, level, bit in (("Left", report[55] & 15, 0x10),
+                                     ("Right", report[55] >> 4, 0x20)) if report[56] & bit}
+
+
 def link_finished(session, now):
     """Stop soon after both earbuds answered, or when no more are likely to."""
     if session.links == 0:
@@ -104,20 +114,20 @@ def read_link():
 
 
 def show_link():
-    """Print levels through a 2.06 adapter. Return True if there were any."""
+    """Print levels through a 2.06 adapter. Return (levels by side, case level)."""
     print("  connecting, sound may drop for a moment...", flush=True)
     try:
         levels, case, problem = read_link()
     except pslink.LinkError as e:
         print(f"  {e}")
-        return False
+        return {}, None
     except PermissionError as e:
         print(f"  no permission to open {e.filename}; run ./setup.sh")
-        return False
+        return {}, None
     except OSError as e:
         print("  the adapter is in use by another program" if e.errno == errno.EBUSY
               else f"  could not open the adapter: {e}")
-        return False
+        return {}, None
     if levels:
         for side in ["Left", "Right"] + sorted(set(levels) - {"Left", "Right"}):
             print(f"  {side + ':':<7}" + (f"{levels[side]}%" if side in levels else "not connected"))
@@ -127,50 +137,75 @@ def show_link():
     if problem:
         print(f"  stopped early: {problem}\n"
               "  if sound does not come back, unplug the adapter and plug it back in")
-    return bool(levels)
+    return levels, case
+
+
+def show_device(dev, product, both_docked, raw):
+    """Print one device. Return (decoded, levels by side, case level)."""
+    nothing = False, {}, None
+    try:
+        report = read_report(dev)
+    except PermissionError:
+        print(f"  no permission to open {dev}; install the udev rule (see README.md)")
+        return nothing
+    except OSError as e:
+        if e.errno == errno.EPIPE and not declares_report(dev):
+            if product == CASE:
+                print("  this case's firmware has no 0xB0 battery report; not supported")
+            elif both_docked:
+                print("  not checked: both earbuds are in the case")
+            else:
+                levels, case = show_link()
+                return bool(levels), levels, case
+        elif e.errno == errno.EPIPE:
+            print("  no battery data; are the earbuds on and connected?")
+        else:
+            print(f"  read failed: {e}")
+        return nothing
+    if raw:
+        shown = ["xx" if 3 <= i < 17 else f"{b:02x}" for i, b in enumerate(report)]
+        for i in range(0, len(shown), 16):
+            print(f"  {i:02d}: {' '.join(shown[i:i + 16])}")
+    decoded, lines = describe(report, product)
+    for line in lines:
+        print("  " + line)
+    if not decoded:
+        return nothing
+    if product == CASE:
+        return True, case_levels(report), None
+    linked = report[56] if report[39] & 1 else 0
+    return True, case_levels(report[:56] + bytes((linked,))), None
 
 
 def main():
     parser = argparse.ArgumentParser(description="Show PULSE Explore battery levels.")
     parser.add_argument("--raw", action="store_true",
                         help="also dump the report (device ID bytes hidden)")
+    parser.add_argument("--case-only", action="store_true",
+                        help="only read a USB-connected case; never touches the adapter")
+    parser.add_argument("--json", action="store_true", help="print JSON, for other programs")
     args = parser.parse_args()
 
     devices = sorted(find_devices(), key=lambda d: d[1] != CASE)   # case first
-    if not devices:
-        sys.exit("No PlayStation Link adapter or USB-connected case found.")
-    ok = both_docked = False
+    if args.case_only:
+        devices = [d for d in devices if d[1] == CASE]
+    if not devices and not args.json:
+        sys.exit("No USB-connected case found." if args.case_only else
+                 "No PlayStation Link adapter or USB-connected case found.")
+    results, both_docked = [], False
     for dev, product in devices:
-        print("Charging case (USB)" if product == CASE else "PS Link adapter")
-        try:
-            report = read_report(dev)
-        except PermissionError:
-            print(f"  no permission to open {dev}; install the udev rule (see README.md)")
-            continue
-        except OSError as e:
-            if e.errno == errno.EPIPE and not declares_report(dev):
-                if product == CASE:
-                    print("  this case's firmware has no 0xB0 battery report; not supported")
-                elif both_docked:
-                    print("  not checked: both earbuds are in the case")
-                else:
-                    ok = show_link() or ok
-            elif e.errno == errno.EPIPE:
-                print("  no battery data; are the earbuds on and connected?")
-            else:
-                print(f"  read failed: {e}")
-            continue
-        if args.raw:
-            shown = ["xx" if 3 <= i < 17 else f"{b:02x}" for i, b in enumerate(report)]
-            for i in range(0, len(shown), 16):
-                print(f"  {i:02d}: {' '.join(shown[i:i + 16])}")
-        decoded, lines = describe(report, product)
-        for line in lines:
-            print("  " + line)
-        ok = ok or decoded
-        if product == CASE and decoded:
-            both_docked = report[56] & 0x30 == 0x30
-    sys.exit(0 if ok else 1)
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text) if args.json else contextlib.nullcontext():
+            print("Charging case (USB)" if product == CASE else "PS Link adapter")
+            decoded, levels, case = show_device(dev, product, both_docked, args.raw)
+        if product == CASE and len(levels) == 2:
+            both_docked = True
+        results.append({"device": "case" if product == CASE else "adapter", "ok": decoded,
+                        "levels": levels, "case": case,
+                        "message": [line.strip() for line in text.getvalue().splitlines()[1:]]})
+    if args.json:
+        print(json.dumps(results))
+    sys.exit(0 if any(r["ok"] for r in results) else 1)
 
 
 if __name__ == "__main__":

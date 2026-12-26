@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Panel icon showing PULSE Explore battery levels (Cinnamon, MATE, Xfce).
+
+Reading through the adapter interrupts sound for a moment, so that only happens when
+"Check now" is clicked. A case plugged in by USB is read every minute; that is harmless.
+"""
+import json
+import os
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("XApp", "1.0")
+gi.require_version("Notify", "0.7")
+from gi.repository import Gio, GLib, Gtk, Notify, XApp
+
+APP_ID = "io.github.themasterprawn.PulseTray"
+HERE = os.path.dirname(os.path.realpath(__file__))
+AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "pulse-tray.desktop")
+ICON = "audio-headphones-symbolic"
+CASE_INTERVAL = 60   # seconds between reads of a USB-connected case
+STALE = 3600         # seconds before a reading is no longer shown in the panel
+LOW = 20             # percent
+
+
+class Reading:
+    def __init__(self, levels, case, source, when):
+        self.levels, self.case, self.source, self.when = levels, case, source, when
+
+    @classmethod
+    def from_results(cls, results, when):
+        """Best reading in pulse-battery's JSON: earbuds in use before docked ones."""
+        for source in ("adapter", "case"):
+            for r in results:
+                if r["device"] == source and r["ok"] and r["levels"]:
+                    return cls(r["levels"], r["case"], source, when)
+        return None
+
+    def lines(self):
+        docked = self.source == "case"
+        text = [f"{side}: " + ("no reading" if side not in self.levels else
+                               f"~{self.levels[side]}% in case" if docked else
+                               f"{self.levels[side]}%") for side in ("Left", "Right")]
+        return text + ([f"Case: ~{self.case}%"] if self.case is not None else [])
+
+    def lowest(self):
+        return min(self.levels.values())
+
+    def low(self):
+        return [side for side, level in self.levels.items() if level <= LOW]
+
+    def replaces(self, old):
+        """Whether a reading from the case should replace old: not if it knows less."""
+        return old is None or len(self.levels) == 2 or old.source == "case" or not old.fresh(self.when)
+
+    def fresh(self, now):
+        return now - self.when < STALE
+
+
+def problem(results):
+    """Why there is no reading, in one line."""
+    messages = [r["message"][-1] for r in results if r["message"]]
+    return messages[-1] if messages else "No adapter or USB-connected case found"
+
+
+class Tray(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.icon = None
+        self.reading, self.status, self.busy = None, "Not checked yet", False
+
+    def do_activate(self):
+        if self.icon:        # started a second time
+            return
+        self.hold()
+        Notify.init("PULSE Explore battery")
+        self.icon = XApp.StatusIcon()
+        self.icon.set_name("pulse-tray")
+        self.icon.set_icon_name(ICON)
+        self.build_menu()
+        self.icon.set_primary_menu(self.menu)
+        self.icon.set_secondary_menu(self.menu)
+        self.refresh()
+        self.read_case()
+        GLib.timeout_add_seconds(CASE_INTERVAL, self.read_case)
+
+    def build_menu(self):
+        self.menu = Gtk.Menu()
+
+        def add(item, handler=None, signal="activate"):
+            if handler:
+                item.connect(signal, handler)
+            self.menu.append(item)
+            return item
+        self.rows = [add(Gtk.MenuItem(label="", sensitive=False)) for _ in range(3)]
+        self.status_row = add(Gtk.MenuItem(label="", sensitive=False))
+        add(Gtk.SeparatorMenuItem())
+        self.check = add(Gtk.MenuItem(label=""), self.on_check)
+        add(Gtk.SeparatorMenuItem())
+        autostart = Gtk.CheckMenuItem(label="Start at login", active=os.path.exists(AUTOSTART))
+        add(autostart, self.on_autostart, "toggled")
+        add(Gtk.MenuItem(label="Quit"), lambda _: self.quit())
+        self.menu.show_all()
+
+    def refresh(self):
+        lines = self.reading.lines() if self.reading else []
+        for i, row in enumerate(self.rows):
+            row.set_label(lines[i] if i < len(lines) else "")
+            row.set_visible(i < len(lines))
+        self.status_row.set_label(self.status)
+        self.check.set_label("Checking..." if self.busy else "Check now (sound drops briefly)")
+        self.check.set_sensitive(not self.busy)
+        fresh = self.reading and self.reading.fresh(time.time())
+        self.icon.set_label(f"{self.reading.lowest()}%" if fresh else "")
+        self.icon.set_tooltip_text("\n".join(["PULSE Explore", *lines, self.status]))
+
+    def run_battery(self, options, done):
+        """Run pulse-battery and call done(results). It always finishes its connection."""
+        try:
+            process = Gio.Subprocess.new(
+                [sys.executable, os.path.join(HERE, "pulse-battery"), "--json", *options],
+                Gio.SubprocessFlags.STDOUT_PIPE)
+        except GLib.Error as e:
+            done(None, e.message)
+            return
+
+        def finished(process, result):
+            try:
+                _, out, _ = process.communicate_utf8_finish(result)
+                results, error = json.loads(out), None
+            except (GLib.Error, ValueError):
+                results, error = None, "pulse-battery failed; run it in a terminal"
+            done(results, error)
+        process.communicate_utf8_async(None, None, finished)
+
+    def on_check(self, _):
+        if self.busy:
+            return
+        self.busy = True
+        self.refresh()
+
+        def done(results, error):
+            self.busy = False
+            reading = Reading.from_results(results or [], time.time())
+            if reading:
+                self.accept(reading)
+                if reading.low():
+                    self.notify_low(reading)
+            else:
+                self.status = f"Last check failed: {error or problem(results)}"
+            self.refresh()
+        self.run_battery([], done)
+
+    def read_case(self):
+        def done(results, _):
+            reading = Reading.from_results(results or [], time.time())
+            if reading and not self.busy and reading.replaces(self.reading):
+                self.accept(reading)
+            self.refresh()       # also drops an old level from the panel
+        if not self.busy:
+            self.run_battery(["--case-only"], done)
+        return GLib.SOURCE_CONTINUE
+
+    def accept(self, reading):
+        self.reading = reading
+        self.status = time.strftime("Checked at %H:%M", time.localtime(reading.when))
+
+    def notify_low(self, reading):
+        text = ", ".join(f"{side} {reading.levels[side]}%" for side in reading.low())
+        try:
+            Notify.Notification.new("Earbud battery low", text, ICON).show()
+        except GLib.Error:
+            pass                 # no notification service
+
+    def on_autostart(self, item):
+        try:
+            if item.get_active():
+                os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+                command = os.path.join(HERE, "pulse-tray")
+                with open(AUTOSTART, "w", encoding="utf-8") as f:
+                    f.write("[Desktop Entry]\nType=Application\nName=PULSE Explore battery\n"
+                            f'Exec="{command}"\nIcon=audio-headphones\n')
+            elif os.path.exists(AUTOSTART):
+                os.remove(AUTOSTART)
+        except OSError as e:
+            self.status = f"Could not change start at login: {e.strerror}"
+            self.refresh()
+
+
+if __name__ == "__main__":
+    sys.exit(Tray().run())

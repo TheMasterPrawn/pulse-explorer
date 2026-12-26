@@ -5,6 +5,7 @@ import errno
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import pty
 import random
@@ -246,7 +247,7 @@ class FakeAdapter(threading.Thread):
 
 
 class LinkBatteryTest(unittest.TestCase):
-    def run_main(self, case_report=None, **patches):
+    def run_main(self, case_report=None, options=(), **patches):
         devices = [("hid", battery.ADAPTER)] + ([("case", battery.CASE)] if case_report else [])
 
         def read(dev):
@@ -258,7 +259,7 @@ class LinkBatteryTest(unittest.TestCase):
             for target, name, value in (
                     (battery, "find_devices", lambda: devices), (battery, "read_report", read),
                     (battery, "declares_report", lambda dev: False),
-                    (sys, "argv", ["pulse-battery"]),
+                    (sys, "argv", ["pulse-battery", *options]),
                     *((battery.pslink, name, value) for name, value in patches.items())):
                 stack.enter_context(mock.patch.object(target, name, value))
             stack.enter_context(contextlib.redirect_stdout(out))
@@ -296,6 +297,24 @@ class LinkBatteryTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("both earbuds are in the case", out)
 
+    def test_case_only_never_touches_adapter(self):
+        never = mock.Mock(side_effect=AssertionError)
+        code, out = self.run_main(report(b"\x11\x01", 0x5F, 0x1F), ["--case-only", "--json"],
+                                  find_adapter=never)
+        self.assertEqual((code, json.loads(out)), (0, [
+            {"device": "case", "ok": True, "levels": {"Left": 100}, "case": None,
+             "message": ["Left:  ~100% (full)", "Right: not in case"]}]))
+        code, out = self.run_main(None, ["--case-only", "--json"], find_adapter=never)
+        self.assertEqual((code, json.loads(out)), (1, []))
+
+    def test_json_from_adapter(self):
+        fake = FakeAdapter([(RIGHT, 2, 76), (LEFT, 1, 61)])
+        fake.start()
+        code, out = self.run_main(None, ["--json"], find_adapter=lambda: (fake.path, SERIAL))
+        result, = json.loads(out)
+        self.assertEqual((code, result["levels"], result["case"]),
+                         (0, {"Left": 61, "Right": 76}, 96))
+
     def test_open_failures(self):
         for error, text in ((PermissionError(errno.EACCES, "x", "/dev/x"), "run ./setup.sh"),
                             (OSError(errno.EBUSY, "x"), "in use by another program")):
@@ -303,6 +322,55 @@ class LinkBatteryTest(unittest.TestCase):
                                       open_port=mock.Mock(side_effect=error))
             self.assertEqual(code, 1)
             self.assertIn(text, out)
+
+
+try:
+    tray = load("pulse-tray")
+except (ImportError, ValueError):   # GTK or XApp not installed
+    tray = None
+
+
+@unittest.skipIf(tray is None, "GTK or XApp not installed")
+class TrayTest(unittest.TestCase):
+    ADAPTER = {"device": "adapter", "ok": True, "levels": {"Left": 61, "Right": 76}, "case": 96,
+               "message": []}
+    DOCKED = {"device": "case", "ok": True, "levels": {"Left": 93}, "case": None, "message": []}
+
+    def test_reading_from_adapter(self):
+        reading = tray.Reading.from_results([self.ADAPTER], 0)
+        self.assertEqual(reading.lines(), ["Left: 61%", "Right: 76%", "Case: ~96%"])
+        self.assertEqual(reading.lowest(), 61)
+
+    def test_adapter_wins_unless_both_docked(self):
+        self.assertEqual(tray.Reading.from_results([self.DOCKED, self.ADAPTER], 0).source, "adapter")
+        failed = dict(self.ADAPTER, ok=False, levels={}, case=None)
+        reading = tray.Reading.from_results([self.DOCKED, failed], 0)
+        self.assertEqual(reading.lines(), ["Left: ~93% in case", "Right: no reading"])
+
+    def test_no_reading(self):
+        self.assertIsNone(tray.Reading.from_results([], 0))
+        failed = dict(self.ADAPTER, ok=False, levels={}, message=["connecting...", "no earbuds connected"])
+        self.assertIsNone(tray.Reading.from_results([failed], 0))
+        self.assertEqual(tray.problem([failed]), "no earbuds connected")
+        self.assertIn("No adapter", tray.problem([]))
+
+    def test_old_reading_leaves_the_panel(self):
+        reading = tray.Reading.from_results([self.ADAPTER], 1000)
+        self.assertTrue(reading.fresh(1000 + tray.STALE - 1))
+        self.assertFalse(reading.fresh(1000 + tray.STALE))
+
+    def test_one_docked_earbud_keeps_adapter_reading(self):
+        full = tray.Reading.from_results([self.ADAPTER], 0)
+        one = tray.Reading.from_results([self.DOCKED], 60)
+        self.assertFalse(one.replaces(full))
+        self.assertTrue(one.replaces(None))
+        self.assertTrue(tray.Reading({"Left": 9, "Right": 9}, None, "case", 60).replaces(full))
+        one.when = tray.STALE
+        self.assertTrue(one.replaces(full))
+
+    def test_low_sides(self):
+        reading = tray.Reading({"Left": 20, "Right": 21}, None, "adapter", 0)
+        self.assertEqual(reading.low(), ["Left"])
 
 
 class AdapterTestScript(unittest.TestCase):

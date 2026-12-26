@@ -92,6 +92,10 @@ authentication (`10 f0`, `11 f0`).
 1. Run `pulse-battery` itself on hardware: it exits about half a second after both earbuds
    answer, much sooner than `adapter-test`. Check that sound continues.
 2. Check one earbud alone, and none connected.
+3. Try `pulse-tray` against the real adapter. So far its menu, label and errors were only
+   tested on Cinnamon with a fake `pulse-battery`. It must not poll the adapter: every
+   connection interrupts sound. Live levels would need a program that stays connected and
+   accepts returning earbuds, which is untested.
 
 To record another capture on Windows, run `tools/record.cmd` as administrator with the adapter
 unplugged, then plug it in. It uses USBPcap1, the adapter's root hub on this PC, and records
