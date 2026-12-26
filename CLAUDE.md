@@ -89,10 +89,22 @@ authentication (`10 f0`, `11 f0`).
 
 ## Next steps
 
-1. Accept a returning earbud without reconnecting both (see below). The next `live.log` will
-   show the slot and audio part of the offer that is not recognised. Do not guess the answer to
-   it: capture docking and undocking on Windows, both earbuds and then one at a time, and copy
-   what Sony's driver sends.
+1. Accept a returning earbud without reconnecting both (background below). Do not guess the
+   answer to its audio offer: a wrong one silences an earbud. **On Windows, capture it:**
+   1. Earbuds out of the case, adapter unplugged. Run `tools/record.cmd` as administrator,
+      then plug the adapter into the same port as for the earlier captures.
+   2. Play music, wait 20 seconds, and note the levels in Sony's app.
+   3. Dock both earbuds for 10 seconds, take them out, wait 20 seconds.
+   4. The same with only the left, then with only the right. Note the time of each step and
+      whether the other earbud kept playing. Ctrl+C to stop.
+   5. `python -I tools/decode.py <capture> --all`, and find what follows each `10 06`: the
+      `10 01`, the driver's accept messages, the `18 82 03` offer (byte 7 is the slot, byte 12
+      the side, bytes 44 on the audio part), the `18 01` after it, and the `00 10` answer.
+   6. Compare with `AUDIO_OFFER`, `AUDIO_TAIL` and `AUDIO_CONFIG` in `pslink.py`. Either the
+      slot or the audio part must differ from what is known. Add the recorded answers, with
+      tests, then have the user retest live levels on Linux.
+
+   Later `live.log` files on the Linux PC also show the slot and audio part of the offer.
 2. Check one earbud alone, and none connected, with plain `pulse-battery`.
 
 ### Live levels on hardware (2026-12-26)
@@ -116,8 +128,9 @@ Without live levels, the tray must not poll the adapter: every connection interr
 To record another capture on Windows, run `tools/record.cmd` as administrator with the adapter
 unplugged, then plug it in. It uses USBPcap1, the adapter's root hub on this PC, and records
 only devices plugged in after it starts. `tools/decode.py` prints a capture with identifiers
-masked; `tools/replay.py` compares `pslink.py` with Sony's driver. The two captures are on
-the Windows PC in `C:\dev\pulse-capture`, not in this repo.
+masked; `tools/replay.py` compares `pslink.py` with Sony's driver. The first two captures
+are on the Windows PC in `C:\dev\pulse-capture`, not in this repo; `record.cmd` saves new
+ones to `%USERPROFILE%\pulse-capture`.
 
 ## Rules for the serial channel
 
