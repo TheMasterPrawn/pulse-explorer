@@ -47,14 +47,22 @@ serial numbers and device addresses, but shows the earbuds' name.
 
 ## Panel icon
 
-`pulse-tray` puts a headphones icon in the panel with the lower earbud's level. Click it for
-all levels, "Check now" and "Start at login". Tested on Cinnamon; it needs GTK 3 and XApp,
+`pulse-tray` puts a headphones icon in the panel with both levels, such as `L47% R55%`. Click
+it for all levels, "Check now" and "Start at login". Tested on Cinnamon; it needs GTK 3 and XApp,
 which Linux Mint includes.
 
-It only connects to the adapter when you click "Check now", because that interrupts sound. A
+By default it only connects to the adapter when you click "Check now", because that
+interrupts sound. A
 case plugged in by USB is read every minute, which does not. A level more than an hour old
 is removed from the panel but stays in the menu. A check that finds an earbud at 20% or
 less shows a notification.
+
+**Live levels (experimental)**, off by default, keeps one connection open instead: one short
+dropout when it starts, then new levels every minute. Docking and undocking work, but when an
+earbud comes back the tray reconnects both, so the other one may drop out for a few seconds.
+If sound does not come back, switch it off and replug the adapter. It stops by itself after
+repeated failed connections. While it is on, `pulse-battery` cannot use the
+adapter. Its log, without serials or addresses, is `~/.cache/pulse-explorer/live.log`.
 
 ## Case battery
 

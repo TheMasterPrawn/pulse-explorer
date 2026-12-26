@@ -89,12 +89,29 @@ authentication (`10 f0`, `11 f0`).
 
 ## Next steps
 
-1. Confirm by ear that sound continues in both earbuds after `pulse-battery` or the tray's
-   "Check now", which disconnect much sooner than `adapter-test`. Levels read correctly
-   through the tray on the real adapter (left 47, right 55, case 86).
-2. Check one earbud alone, and none connected.
-3. The tray must not poll the adapter: every connection interrupts sound. Live levels would
-   need a program that stays connected and accepts returning earbuds, which is untested.
+1. Accept a returning earbud without reconnecting both (see below). The next `live.log` will
+   show the slot and audio part of the offer that is not recognised. Do not guess the answer to
+   it: capture docking and undocking on Windows, both earbuds and then one at a time, and copy
+   what Sony's driver sends.
+2. Check one earbud alone, and none connected, with plain `pulse-battery`.
+
+### Live levels on hardware (2026-12-26)
+
+Tested with music: both earbuds docked and undocked, then left alone, then right alone. The
+user reports sound came back each time. What `live.log` showed:
+
+- Every return, also of both together, made an audio offer that `audio_config` does not
+  recognise. The session then ends and a new one links both earbuds, 5 to 7 seconds after the
+  earbud announced itself. So it works through a full reconnect, not by rejoining.
+- On docking, an earbud sends its battery with last byte 3, then the adapter sends `10 06` with
+  `11 00`, or `09 00` when it was the second to leave. That is not the connection slot, so the
+  code forgets both addresses, which is harmless.
+- `10 08` always carried `10 02`.
+- The adapter did not restart on USB while the connection was held open.
+- A docked earbud's case level jumped (82 to 95), then disagreed with the other earbud's.
+
+Sound continues in both earbuds after "Check now" in the tray (confirmed by the user).
+Without live levels, the tray must not poll the adapter: every connection interrupts sound.
 
 To record another capture on Windows, run `tools/record.cmd` as administrator with the adapter
 unplugged, then plug it in. It uses USBPcap1, the adapter's root hub on this PC, and records

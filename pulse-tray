@@ -3,9 +3,11 @@
 
 Reading through the adapter interrupts sound for a moment, so that only happens when
 "Check now" is clicked. A case plugged in by USB is read every minute; that is harmless.
+With "Live levels" on, one connection stays open instead (pulse-battery --watch).
 """
 import json
 import os
+import signal
 import sys
 import time
 
@@ -17,6 +19,8 @@ from gi.repository import Gio, GLib, Gtk, Notify, XApp
 
 APP_ID = "io.github.themasterprawn.PulseTray"
 HERE = os.path.dirname(os.path.realpath(__file__))
+LIVE = os.path.join(GLib.get_user_config_dir(), "pulse-explorer", "live")   # exists when on
+LOG = os.path.join(GLib.get_user_cache_dir(), "pulse-explorer", "live.log")
 AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", "pulse-tray.desktop")
 ICON = "audio-headphones-symbolic"
 CASE_INTERVAL = 60   # seconds between reads of a USB-connected case
@@ -25,8 +29,9 @@ LOW = 20             # percent
 
 
 class Reading:
-    def __init__(self, levels, case, source, when):
+    def __init__(self, levels, case, source, when, connected=None):
         self.levels, self.case, self.source, self.when = levels, case, source, when
+        self.connected = levels if connected is None else connected   # sides now in use
 
     @classmethod
     def from_results(cls, results, when):
@@ -41,11 +46,18 @@ class Reading:
         docked = self.source == "case"
         text = [f"{side}: " + ("no reading" if side not in self.levels else
                                f"~{self.levels[side]}% in case" if docked else
-                               f"{self.levels[side]}%") for side in ("Left", "Right")]
+                               f"{self.levels[side]}%" +
+                               ("" if side in self.connected else " (not connected)"))
+                for side in ("Left", "Right")]
         return text + ([f"Case: ~{self.case}%"] if self.case is not None else [])
 
-    def lowest(self):
-        return min(self.levels.values())
+    def panel(self):
+        """Short text for the panel, such as L47% R55%."""
+        if not any(side in self.connected for side in self.levels):
+            return ""
+        return " ".join(side[0] + (f"{self.levels[side]}%" if side in self.levels
+                                   and side in self.connected else "--")
+                        for side in ("Left", "Right"))
 
     def low(self):
         return [side for side, level in self.levels.items() if level <= LOW]
@@ -69,6 +81,8 @@ class Tray(Gtk.Application):
         super().__init__(application_id=APP_ID)
         self.icon = None
         self.reading, self.status, self.busy = None, "Not checked yet", False
+        self.live = None         # the pulse-battery --watch process
+        self.warned = set()      # sides already reported as low
 
     def do_activate(self):
         if self.icon:        # started a second time
@@ -84,6 +98,8 @@ class Tray(Gtk.Application):
         self.refresh()
         self.read_case()
         GLib.timeout_add_seconds(CASE_INTERVAL, self.read_case)
+        if os.path.exists(LIVE):
+            self.live_item.set_active(True)
 
     def build_menu(self):
         self.menu = Gtk.Menu()
@@ -97,10 +113,12 @@ class Tray(Gtk.Application):
         self.status_row = add(Gtk.MenuItem(label="", sensitive=False))
         add(Gtk.SeparatorMenuItem())
         self.check = add(Gtk.MenuItem(label=""), self.on_check)
+        self.live_item = add(Gtk.CheckMenuItem(label="Live levels (experimental)"),
+                             self.on_live, "toggled")
         add(Gtk.SeparatorMenuItem())
         autostart = Gtk.CheckMenuItem(label="Start at login", active=os.path.exists(AUTOSTART))
         add(autostart, self.on_autostart, "toggled")
-        add(Gtk.MenuItem(label="Quit"), lambda _: self.quit())
+        add(Gtk.MenuItem(label="Quit"), self.on_quit)
         self.menu.show_all()
 
     def refresh(self):
@@ -109,10 +127,12 @@ class Tray(Gtk.Application):
             row.set_label(lines[i] if i < len(lines) else "")
             row.set_visible(i < len(lines))
         self.status_row.set_label(self.status)
-        self.check.set_label("Checking..." if self.busy else "Check now (sound drops briefly)")
-        self.check.set_sensitive(not self.busy)
+        self.check.set_label("Live: updates every minute" if self.live else
+                             "Checking..." if self.busy else "Check now (sound drops briefly)")
+        self.check.set_sensitive(not self.busy and not self.live)
+        self.live_item.set_sensitive(not self.busy)
         fresh = self.reading and self.reading.fresh(time.time())
-        self.icon.set_label(f"{self.reading.lowest()}%" if fresh else "")
+        self.icon.set_label(self.reading.panel() if fresh else "")
         self.icon.set_tooltip_text("\n".join(["PULSE Explore", *lines, self.status]))
 
     def run_battery(self, options, done):
@@ -135,7 +155,7 @@ class Tray(Gtk.Application):
         process.communicate_utf8_async(None, None, finished)
 
     def on_check(self, _):
-        if self.busy:
+        if self.busy or self.live:
             return
         self.busy = True
         self.refresh()
@@ -145,8 +165,6 @@ class Tray(Gtk.Application):
             reading = Reading.from_results(results or [], time.time())
             if reading:
                 self.accept(reading)
-                if reading.low():
-                    self.notify_low(reading)
             else:
                 self.status = f"Last check failed: {error or problem(results)}"
             self.refresh()
@@ -165,6 +183,82 @@ class Tray(Gtk.Application):
     def accept(self, reading):
         self.reading = reading
         self.status = time.strftime("Checked at %H:%M", time.localtime(reading.when))
+        if reading.source == "adapter":
+            low = set(reading.low())
+            if low - self.warned:
+                self.notify_low(reading)
+            self.warned = low
+
+    def on_live(self, item):
+        try:
+            if item.get_active():
+                os.makedirs(os.path.dirname(LIVE), exist_ok=True)
+                open(LIVE, "w").close()
+            elif os.path.exists(LIVE):
+                os.remove(LIVE)
+        except OSError:
+            pass                 # only means the choice is not remembered
+        if item.get_active():
+            self.start_live()
+        else:
+            self.stop_live()
+            self.status = "Live levels off"
+        self.refresh()
+
+    def start_live(self):
+        try:
+            os.makedirs(os.path.dirname(LOG), exist_ok=True)
+            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE)
+            launcher.set_stderr_file_path(LOG)
+            self.live = launcher.spawnv(
+                [sys.executable, os.path.join(HERE, "pulse-battery"), "--watch"])
+        except (OSError, GLib.Error) as e:
+            self.status = f"Could not start live levels: {e}"
+            GLib.idle_add(self.live_item.set_active, False)
+            return
+        self.status = "Connecting, sound drops briefly"
+        self.next_line(self.live, Gio.DataInputStream.new(self.live.get_stdout_pipe()))
+
+    def next_line(self, process, stream):
+        def got(stream, result):
+            try:
+                line, _ = stream.read_line_finish_utf8(result)
+            except GLib.Error:
+                line = None
+            if process is not self.live:       # switched off meanwhile
+                return
+            if line is None:
+                self.live_ended()
+                return
+            self.show_live(json.loads(line))
+            self.next_line(process, stream)
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
+
+    def show_live(self, state):
+        if state["levels"] and state["connected"]:
+            self.accept(Reading(state["levels"], state["case"], "adapter", time.time(),
+                                state["connected"]))
+        elif self.reading and self.reading.source == "adapter":
+            self.reading.connected = []
+        if state["message"]:
+            self.status = state["message"]
+        self.refresh()
+
+    def live_ended(self):
+        reason = self.status if self.status.startswith("Gave up") else "Live levels stopped"
+        self.live = None
+        self.live_item.set_active(False)
+        self.status = reason
+        self.refresh()
+
+    def stop_live(self):
+        if self.live:
+            self.live.send_signal(signal.SIGTERM)
+            self.live = None
+
+    def on_quit(self, _):
+        self.stop_live()
+        self.quit()
 
     def notify_low(self, reading):
         text = ", ".join(f"{side} {reading.levels[side]}%" for side in reading.low())

@@ -19,13 +19,21 @@ import glob
 import io
 import json
 import os
+import signal
 import sys
+import time
 
 sys.dont_write_bytecode = True
 import pslink
 
 ADAPTER, CASE = 0x0ECC, 0x0ED0
 REPORT_ID, LENGTH = 0xB0, 64
+POLL = 60          # seconds between battery reads in --watch
+RETRY = 2          # seconds before looking for the adapter again
+MAX_FAILURES = 3   # failed connections in a row before --watch gives up
+MAX_DROPS = 5      # connections lost right after linking within DROP_WINDOW seconds, likewise
+DROP_WINDOW = 600
+STEADY = 10        # seconds after which a lost connection is normal: an earbud came back alone
 HIDIOCGFEATURE = 0xC0000000 | (LENGTH << 16) | (ord("H") << 8) | 0x07
 
 
@@ -125,7 +133,7 @@ def show_link():
         print(f"  no permission to open {e.filename}; run ./setup.sh")
         return {}, None
     except OSError as e:
-        print("  the adapter is in use by another program" if e.errno == errno.EBUSY
+        print("  the adapter is in use by another program (pulse-tray with live levels on?)" if e.errno == errno.EBUSY
               else f"  could not open the adapter: {e}")
         return {}, None
     if levels:
@@ -138,6 +146,91 @@ def show_link():
         print(f"  stopped early: {problem}\n"
               "  if sound does not come back, unplug the adapter and plug it back in")
     return levels, case
+
+
+def watch(emit, stopped, log):
+    """Stay connected to a 2.06 adapter. Calls emit(state) on every change until stopped()."""
+    levels, case, failures, drops, last = {}, None, 0, [], None
+
+    def report_state(status, connected=(), message="", force=False):
+        nonlocal last
+        state = {"status": status, "levels": dict(levels), "connected": sorted(connected),
+                 "case": case, "message": message}
+        if force or state != last:
+            last = state
+            emit(state)
+
+    while not stopped():
+        fd = None
+        try:
+            path, serial = pslink.find_adapter()
+            fd = pslink.open_port(path)
+        except (pslink.LinkError, OSError) as e:   # nothing was sent, so keep trying
+            report_state("waiting", message=str(e) if isinstance(e, pslink.LinkError) else
+                         "The adapter is in use by another program" if e.errno == errno.EBUSY else
+                         "No permission to open the adapter; run ./setup.sh"
+                         if isinstance(e, PermissionError) else f"Could not open the adapter: {e}")
+            time.sleep(RETRY)
+            continue
+        session = pslink.Session(fd, pslink.Messages(serial, pslink.host_id(serial)), stay=True)
+        session.log = log
+        log("connecting")
+        report_state("waiting", message="Waiting for the earbuds")
+        seen, worked, next_read = 0, False, session.start + POLL
+
+        def finished(s, now):
+            nonlocal seen, worked, next_read, case
+            if s.links and now >= next_read:
+                next_read = now + POLL
+                s.schedule([pslink.read_property(pslink.BATTERY)], 0)
+            levels.update({side: level for side, (level, _) in s.battery.items()})
+            case = case if s.case is None else s.case
+            worked = worked or s.links == 2
+            if s.links or worked:
+                report_state("live" if s.links else "waiting", s.answered,
+                             "" if s.links else "Waiting for the earbuds", force=s.replies != seen)
+            seen = s.replies
+            return stopped() and not s.queue       # never stop halfway through a message set
+
+        problem = None
+        try:
+            session.run(finished)
+        except OSError as e:
+            problem = f"adapter went away: {e}"
+        finally:
+            os.close(fd)
+        problem = problem or session.error
+        if problem is None:
+            break
+        log(problem)
+        worked = worked or session.links == 2
+        failures = 0 if worked else failures + 1
+        now = time.monotonic()
+        drops = [t for t in drops if now - t < DROP_WINDOW]
+        if session.linked_at is None or now - session.linked_at < STEADY:
+            drops.append(now)
+        if failures >= MAX_FAILURES or len(drops) >= MAX_DROPS:   # each try interrupts sound
+            report_state("failed", message=f"Gave up: {problem}")
+            return False
+        report_state("waiting", message="Reconnecting to the adapter")
+        time.sleep(RETRY)
+    return True
+
+
+def run_watch():
+    parent, stop = os.getppid(), []
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stop.append(True))
+
+    def log(text):
+        print(time.strftime("%H:%M:%S"), text, file=sys.stderr, flush=True)
+    try:
+        ok = watch(lambda state: print(json.dumps(state), flush=True),
+                   lambda: bool(stop) or os.getppid() != parent, log)
+    except BrokenPipeError:
+        os._exit(1)
+    log("stopped")
+    sys.exit(0 if ok else 1)
 
 
 def show_device(dev, product, both_docked, raw):
@@ -184,7 +277,11 @@ def main():
     parser.add_argument("--case-only", action="store_true",
                         help="only read a USB-connected case; never touches the adapter")
     parser.add_argument("--json", action="store_true", help="print JSON, for other programs")
+    parser.add_argument("--watch", action="store_true",
+                        help="stay connected to a 2.06 adapter; print JSON on every change")
     args = parser.parse_args()
+    if args.watch:
+        run_watch()
 
     devices = sorted(find_devices(), key=lambda d: d[1] != CASE)   # case first
     if args.case_only:

@@ -150,7 +150,9 @@ def open_port(path):
 
 
 class Session:
-    def __init__(self, fd, messages):
+    def __init__(self, fd, messages, stay=False):
+        """stay: keep going when earbuds disconnect, and accept them when they return."""
+        self.stay = stay
         self.fd, self.messages = fd, messages
         self.start = time.monotonic()
         self.queue = []          # (due time, message, tied to the current earbud connection)
@@ -159,11 +161,13 @@ class Session:
         self.accepting_until = 0.0
         self.offer = None
         self.sides = {}          # connection slot -> side number
-        self.offered = set()     # addresses that got as far as an audio offer
+        self.offered = {}        # address -> connection slot, once it made an audio offer
         self.links = 0
         self.linked_at = None
         self.battery = {}        # side name -> (own level, case level)
         self.case = None         # latest case level from either earbud
+        self.answered = set()    # side names heard from since the last disconnect
+        self.replies = 0         # battery messages so far
         self.error = None
 
     def log(self, text):
@@ -194,7 +198,7 @@ class Session:
             if len(m) != 62:
                 self.error = "unfamiliar audio offer"
                 return
-            self.offered.add(m[3:7])
+            self.offered[m[3:7]] = m[7]
             self.sides[m[7]] = m[12]
             self.schedule(self.messages.connected(m[7]), 0)
         elif m[:2] == b"\x18\x01":
@@ -203,6 +207,8 @@ class Session:
                 self.error = "audio configuration arrived before any audio offer"
             elif config is None:
                 self.error = "unfamiliar audio offer"
+                self.log(f"offer: slot {self.offer[7]:02x}, audio part "    # no identifiers here
+                         f"{self.offer[44:].hex()}, then {m.hex()}")
             else:
                 self.schedule([config], 0, delay=0.05)
         elif len(m) >= 7 and m[:2] == b"\x20\x20" and m[3] == 0x23:
@@ -221,6 +227,8 @@ class Session:
             self.announced(payload[:4])
         elif kind == 0x04:
             self.log("an earbud was not ready, waiting for it to try again")
+        elif kind == 0x06 and self.links and self.stay:
+            self.dropped(payload)
         elif kind == 0x06 and self.links:
             self.error = "an earbud disconnected"
         elif kind == 0x06:
@@ -233,11 +241,24 @@ class Session:
         elif kind == 0x08:
             self.links += 1
             self.linked_at = time.monotonic()
-            self.log(f"earbud {self.links} of 2 linked")
+            self.log(f"earbud {self.links} of 2 linked, status {payload[:2].hex(' ')}")
             self.schedule([read_property(NAME)] if self.links == 1 else [], 0)
             self.schedule([read_property(BATTERY)], 0, delay=0.1)
         elif kind != 0x01:
             self.log(f"unknown status {kind:02x}, not answered")
+
+    def dropped(self, payload):
+        """One linked earbud went away; be ready to accept it again."""
+        self.links -= 1
+        self.log(f"earbud disconnected, {self.links} left, status {payload[:2].hex(' ')}")
+        # The last byte looks like the connection slot. If not, forget both: an earbud that
+        # is still linked does not announce itself, so that does no harm.
+        gone = [a for a, slot in self.offered.items() if payload[1:2] == bytes((slot,))]
+        for address in gone or list(self.offered):
+            del self.offered[address]
+        self.answered.clear()    # whoever is left answers the next read
+        if self.links:
+            self.schedule([read_property(BATTERY)], 0, delay=0.5)
 
     def announced(self, address):
         """Accept each earbud, one at a time. They repeat this until connected."""
@@ -257,6 +278,8 @@ class Session:
             side = SIDES.get(self.sides.get((source & 0x7F) << 1), f"Earbud {source:02x}")
             self.battery[side] = (data[0], data[1])
             self.case = data[1]
+            self.answered.add(side)
+            self.replies += 1
             self.log(f"BATTERY reply: {side} {data[0]}%, case {data[1]}%, last byte {data[2]}")
         elif (prop, group) == (NAME, 0xFE):
             self.log("name: " + data[1:].split(b"\0")[0].decode("utf-8", "replace"))

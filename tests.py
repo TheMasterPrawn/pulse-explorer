@@ -12,6 +12,7 @@ import random
 import sys
 import termios
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -115,6 +116,26 @@ class AdapterTest(unittest.TestCase):
         s.handle(b"\x10\x08\x10\x02")
         s.handle(b"\x10\x06\x08\x10")
         self.assertEqual(s.error, "an earbud disconnected")
+
+    def test_staying_connected_accepts_returning_earbud(self):
+        for status in (b"\x10\x06\x08\x10", b"\x10\x06\x08\x99"):   # slot known or not
+            s = FakeSession()
+            s.stay = True
+            s.handle(RECORD)
+            for address, slot, side in ((LEFT, 0x10, 1), (RIGHT, 0x20, 2)):
+                s.handle(offer(address, slot, side))
+                s.handle(pslink.AUDIO_TAIL)
+                s.handle(b"\x10\x08\x10\x02")
+            s.handle(b"\x20\x20\x88\x23\x10\xfe\x03\x48\x55\x00")
+            self.assertEqual(s.answered, {"Left"})
+            s.queue.clear()
+            s.handle(status)
+            self.assertIsNone(s.error)
+            self.assertEqual((s.links, s.answered), (1, set()))
+            self.assertEqual(s.queued(), [pslink.read_property(pslink.BATTERY)])
+            s.queue.clear()
+            s.handle(b"\x10\x01" + LEFT)
+            self.assertEqual(s.queued(), s.messages.accept(LEFT, RIGHT[::-1]))
 
     def test_no_link_record_stops(self):
         s = FakeSession()
@@ -297,6 +318,104 @@ class LinkBatteryTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("both earbuds are in the case", out)
 
+    def watch(self, step, find=None, **constants):
+        """Run watch(); step(states) runs after each state and returns True to stop."""
+        states, stop = [], []
+
+        def emit(state):
+            states.append(state)
+            if step(states):
+                stop.append(True)
+        deadline = time.monotonic() + 15
+        with mock.patch.multiple(battery, RETRY=0.05, **constants), \
+             mock.patch.object(battery.pslink, "find_adapter", find):
+            result = battery.watch(emit, lambda: bool(stop) or time.monotonic() > deadline,
+                                   lambda text: None)
+        self.assertLess(time.monotonic(), deadline, states)
+        return result, states
+
+    def test_watch_survives_docking(self):
+        fake = FakeAdapter([(RIGHT, 2, 76), (LEFT, 1, 61)])
+        fake.start()
+        docked = []
+
+        def step(states):
+            both = states[-1]["connected"] == ["Left", "Right"]
+            if both and not docked:
+                docked.append(len(states))
+                fake.linked = 0
+                fake.tell(b"\x10\x06\x08\x10")
+                fake.tell(b"\x10\x06\x08\x20")
+                fake.announce()
+                return False
+            return both and any(not s["connected"] for s in states[docked[0]:])
+        result, states = self.watch(step, lambda: (fake.path, SERIAL))
+        self.assertTrue(result)
+        self.assertEqual((states[-1]["levels"], states[-1]["case"], states[-1]["status"]),
+                         ({"Left": 61, "Right": 76}, 96, "live"))
+        self.assertEqual(fake.got.count(b"\0\1"), 1)     # connected once only
+
+    def test_watch_polls(self):
+        fake = FakeAdapter([(RIGHT, 2, 76), (LEFT, 1, 61)])
+        fake.start()
+
+        def step(states):
+            fake.earbuds[0] = (RIGHT, 2, 75)
+            return states[-1]["levels"].get("Right") == 75
+        self.watch(step, lambda: (fake.path, SERIAL), POLL=2)
+
+    def test_watch_gives_up_on_repeated_failures(self):
+        opened = []
+
+        class Broken(FakeAdapter):
+            def answer(self, m):
+                self.tell(b"\x18\x82\x03\0")            # unfamiliar offer
+
+        def find():
+            opened.append(Broken([]))
+            opened[-1].start()
+            return opened[-1].path, SERIAL
+        result, states = self.watch(lambda states: False, find)
+        self.assertFalse(result)
+        self.assertEqual((len(opened), states[-1]["status"]), (battery.MAX_FAILURES, "failed"))
+
+    def test_watch_gives_up_when_good_connections_keep_dropping(self):
+        opened = []
+
+        class Flaky(FakeAdapter):
+            def answer(self, m):
+                super().answer(m)
+                if self.linked == 2:
+                    self.tell(b"\x18\x82\x03\0")        # breaks the working connection
+
+        def find():
+            opened.append(Flaky([(RIGHT, 2, 76), (LEFT, 1, 61)]))
+            opened[-1].start()
+            return opened[-1].path, SERIAL
+        result, states = self.watch(lambda states: False, find, MAX_DROPS=2)
+        self.assertEqual((result, len(opened), states[-1]["status"]), (False, 2, "failed"))
+
+    def test_watch_keeps_going_when_steady_connections_end(self):
+        opened = []
+
+        class Rejoin(FakeAdapter):
+            def answer(self, m):
+                super().answer(m)
+                if self.linked == 2:
+                    self.tell(b"\x18\x82\x03\0")
+
+        def find():
+            opened.append(Rejoin([(RIGHT, 2, 76), (LEFT, 1, 61)]))
+            opened[-1].start()
+            return opened[-1].path, SERIAL
+        result, _ = self.watch(lambda states: len(opened) > 3, find, MAX_DROPS=2, STEADY=0)
+        self.assertTrue(result)
+
+    def test_watch_waits_for_adapter(self):
+        find = mock.Mock(side_effect=pslink.LinkError("none"))
+        result, states = self.watch(lambda states: find.call_count >= 1, find)
+        self.assertEqual((result, states[0]["status"]), (True, "waiting"))
+
     def test_case_only_never_touches_adapter(self):
         never = mock.Mock(side_effect=AssertionError)
         code, out = self.run_main(report(b"\x11\x01", 0x5F, 0x1F), ["--case-only", "--json"],
@@ -339,7 +458,7 @@ class TrayTest(unittest.TestCase):
     def test_reading_from_adapter(self):
         reading = tray.Reading.from_results([self.ADAPTER], 0)
         self.assertEqual(reading.lines(), ["Left: 61%", "Right: 76%", "Case: ~96%"])
-        self.assertEqual(reading.lowest(), 61)
+        self.assertEqual(reading.panel(), "L61% R76%")
 
     def test_adapter_wins_unless_both_docked(self):
         self.assertEqual(tray.Reading.from_results([self.DOCKED, self.ADAPTER], 0).source, "adapter")
@@ -367,6 +486,13 @@ class TrayTest(unittest.TestCase):
         self.assertTrue(tray.Reading({"Left": 9, "Right": 9}, None, "case", 60).replaces(full))
         one.when = tray.STALE
         self.assertTrue(one.replaces(full))
+
+    def test_live_with_one_or_no_earbud(self):
+        reading = tray.Reading({"Left": 61, "Right": 76}, 96, "adapter", 0, ["Right"])
+        self.assertEqual(reading.panel(), "L-- R76%")
+        self.assertEqual(reading.lines()[0], "Left: 61% (not connected)")
+        reading.connected = []
+        self.assertEqual(reading.panel(), "")
 
     def test_low_sides(self):
         reading = tray.Reading({"Left": 20, "Right": 21}, None, "adapter", 0)
